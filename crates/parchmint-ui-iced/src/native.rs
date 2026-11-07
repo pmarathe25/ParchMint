@@ -442,6 +442,33 @@ pub enum NativeProjectOpenResult {
 
 /// Desktop lifecycle callbacks invoked by native window interactions.
 pub trait NativeDesktopCallbacks: Send + Sync {
+    fn connect_chatgpt_plan(
+        &self,
+        _window: parchmint_platform_api::WindowCapability,
+        _expected: parchmint_preferences::AssistantPreferences,
+        _account_key: Option<String>,
+        _cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<parchmint_preferences::AssistantPreferences, String> {
+        Err("ChatGPT sign-in is unavailable".into())
+    }
+    fn retry_chatgpt_plan(
+        &self,
+        _expected: parchmint_preferences::AssistantPreferences,
+    ) -> Result<parchmint_preferences::AssistantPreferences, String> {
+        Err("ChatGPT plan retry is unavailable".into())
+    }
+    fn begin_chatgpt_disconnect(
+        &self,
+        _expected: parchmint_preferences::AssistantPreferences,
+    ) -> Result<(), String> {
+        Err("ChatGPT sign-out is unavailable".into())
+    }
+    fn disconnect_chatgpt_plan(
+        &self,
+        _expected: parchmint_preferences::AssistantPreferences,
+    ) -> Result<parchmint_preferences::AssistantPreferences, String> {
+        Err("ChatGPT sign-out is unavailable".into())
+    }
     fn open_project(&self, project: PathBuf) -> Result<NativeProjectOpenResult, String>;
     fn close_project(&self, project: PathBuf) -> Result<(), String>;
 
@@ -497,6 +524,19 @@ pub trait NativeDesktopCallbacks: Send + Sync {
         _remove_key: bool,
     ) -> Result<parchmint_preferences::AssistantPreferences, String> {
         Err("AI assistant settings are unavailable".into())
+    }
+    fn assistant_models(
+        &self,
+        _profile: parchmint_preferences::AssistantPreferences,
+    ) -> Result<Vec<String>, String> {
+        Err("Model listing is unavailable".into())
+    }
+    fn choose_assistant_model(
+        &self,
+        _expected: parchmint_preferences::AssistantPreferences,
+        _model: String,
+    ) -> Result<parchmint_preferences::AssistantPreferences, String> {
+        Err("Model selection is unavailable".into())
     }
     fn set_keybindings(&self, _bindings: parchmint_preferences::Keybindings) -> Result<(), String> {
         Err("Shortcut settings are unavailable".into())
@@ -759,11 +799,33 @@ enum Message {
     },
     OpenRecentProject(PathBuf),
     PreferencesChanged(parchmint_preferences::ApplicationPreferences),
+    AssistantPlanFinished {
+        retry: bool,
+        expected: parchmint_preferences::AssistantPreferences,
+        window: window::Id,
+        session: ProjectSessionCapability,
+        edit_generation: u64,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        profile: Option<parchmint_preferences::AssistantPreferences>,
+        result: Result<parchmint_preferences::AssistantPreferences, String>,
+    },
     AssistantSettingsFinished {
         window: window::Id,
         session: ProjectSessionCapability,
         edit_generation: u64,
         removing_key: bool,
+        result: Result<parchmint_preferences::AssistantPreferences, String>,
+    },
+    AssistantModelsFinished {
+        window: window::Id,
+        session: ProjectSessionCapability,
+        profile: parchmint_preferences::AssistantPreferences,
+        result: Result<Vec<String>, String>,
+    },
+    AssistantModelSelected {
+        window: window::Id,
+        session: ProjectSessionCapability,
+        expected: parchmint_preferences::AssistantPreferences,
         result: Result<parchmint_preferences::AssistantPreferences, String>,
     },
     AssistantFinished {
@@ -1161,6 +1223,18 @@ fn resolved_system_appearance(appearance: SystemAppearance) -> ResolvedAppearanc
 /// open as temporary preview tabs, but a modifier gesture must only extend the
 /// tree selection.
 fn apply_hierarchy_pointer_modifiers(message: &mut ProjectMessage, modifiers: keyboard::Modifiers) {
+    if let ProjectMessage::SelectAndToggleHierarchyExpanded(node_id) = message
+        && (modifiers.shift() || modifiers.command())
+    {
+        *message = ProjectMessage::SelectHierarchy {
+            node_id: node_id.clone(),
+            gesture: if modifiers.shift() {
+                SelectionGesture::ContiguousRange
+            } else {
+                SelectionGesture::Additive
+            },
+        };
+    }
     if let ProjectMessage::PreviewHierarchyNode(node_id) = message
         && (modifiers.shift() || modifiers.command())
     {
@@ -2507,6 +2581,19 @@ impl NativeDesktop {
             workspace.shortcut_settings_mut().keybindings = self.keybindings.clone();
             workspace.shortcut_settings_mut().shortcuts_busy = self.keybindings_busy;
             let assistant = workspace.assistant_settings_mut();
+            if assistant.saved_profile != self.assistant_preferences {
+                let mut prior = assistant.saved_profile.clone();
+                prior.model = self.assistant_preferences.model.clone();
+                if prior == self.assistant_preferences
+                    && assistant.models_profile.as_ref() == Some(&assistant.saved_profile)
+                {
+                    assistant.models_profile = Some(self.assistant_preferences.clone());
+                } else {
+                    assistant.models.clear();
+                    assistant.models_profile = None;
+                    assistant.models_error = None;
+                }
+            }
             assistant.saved_profile = self.assistant_preferences.clone();
             if !assistant.dirty && !assistant.busy {
                 assistant.profile = self.assistant_preferences.clone();
@@ -3275,6 +3362,155 @@ impl NativeDesktop {
                     .set_recent_projects(launcher_recent_projects(values.recent_projects));
                 Task::none()
             }
+            Message::AssistantModelsFinished {
+                window,
+                session,
+                profile,
+                result,
+            } => {
+                let Some(NativeWindow::Project(state)) = self.windows.get_mut(&window) else {
+                    return Task::none();
+                };
+                if state.project.session != session {
+                    return Task::none();
+                }
+                if let Some(workspace) = state.workspace.as_mut() {
+                    let settings = workspace.assistant_settings_mut();
+                    settings.models_loading = false;
+                    if settings.saved_profile == profile {
+                        match result {
+                            Ok(models) => {
+                                settings.models = models;
+                                settings.models_profile = Some(profile);
+                                settings.models_error = None;
+                            }
+                            Err(error) => {
+                                settings.models.clear();
+                                settings.models_profile = None;
+                                settings.models_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::AssistantModelSelected {
+                window,
+                session,
+                expected,
+                result,
+            } => {
+                let Some(NativeWindow::Project(state)) = self.windows.get_mut(&window) else {
+                    return Task::none();
+                };
+                if state.project.session != session {
+                    return Task::none();
+                }
+                if let Some(workspace) = state.workspace.as_mut() {
+                    let settings = workspace.assistant_settings_mut();
+                    settings.busy = false;
+                    match result {
+                        Ok(profile)
+                            if self.assistant_preferences == expected
+                                || self.assistant_preferences == profile =>
+                        {
+                            if settings.models_profile.as_ref() == Some(&expected) {
+                                settings.models_profile = Some(profile.clone());
+                            }
+                            settings.saved_profile = profile.clone();
+                            if !settings.dirty {
+                                settings.profile = profile.clone();
+                            }
+                            settings.models_error = None;
+                            self.assistant_preferences = profile;
+                        }
+                        Ok(_) => {
+                            settings.models_error =
+                                Some("Provider settings changed. Reopen the model picker.".into())
+                        }
+                        Err(error) => settings.models_error = Some(error),
+                    }
+                }
+                Task::none()
+            }
+            Message::AssistantPlanFinished {
+                retry,
+                expected,
+                window,
+                session,
+                edit_generation,
+                cancelled,
+                profile,
+                result,
+            } => {
+                let current = matches!(self.windows.get(&window), Some(NativeWindow::Project(state)) if state.project.session == session && state.workspace.as_ref().is_some_and(|workspace| workspace.assistant_settings().plan_cancel.as_ref().is_some_and(|token| Arc::ptr_eq(token, &cancelled))));
+                let owner_exists = matches!(self.windows.get(&window), Some(NativeWindow::Project(state)) if state.project.session == session);
+                // A superseded attempt cannot update its replacement. A closed
+                // origin may still complete a process-wide disconnect.
+                if !current && owner_exists {
+                    return Task::none();
+                }
+                let Some(profile) = profile else {
+                    if current
+                        && let Some(NativeWindow::Project(state)) = self.windows.get_mut(&window)
+                        && let Some(workspace) = state.workspace.as_mut()
+                    {
+                        let settings = workspace.assistant_settings_mut();
+                        settings.plan_cancel = None;
+                        settings.busy = false;
+                        settings.error = result.err();
+                    }
+                    return Task::none();
+                };
+                if self.assistant_preferences != expected && self.assistant_preferences != profile {
+                    if current
+                        && let Some(NativeWindow::Project(state)) = self.windows.get_mut(&window)
+                        && let Some(workspace) = state.workspace.as_mut()
+                    {
+                        let settings = workspace.assistant_settings_mut();
+                        settings.plan_cancel = None;
+                        settings.busy = false;
+                        settings.error = Some("AI settings changed while signing in. Reopen Settings to check the active account.".into());
+                    }
+                    return Task::none();
+                }
+                self.assistant_preferences = profile.clone();
+                for (id, window_state) in &mut self.windows {
+                    if let NativeWindow::Project(state) = window_state
+                        && let Some(workspace) = state.workspace.as_mut()
+                    {
+                        if retry && result.is_ok() {
+                            workspace.clear_plan_pause_errors();
+                        }
+                        let settings = workspace.assistant_settings_mut();
+                        settings.saved_profile = profile.clone();
+                        settings.plan_requests_blocked = profile.authentication
+                            == parchmint_preferences::AssistantAuthentication::ChatGptPlan
+                            && profile.chatgpt_credential_reference.is_none();
+                        settings.models.clear();
+                        settings.models_profile = None;
+                        if current && *id == window {
+                            settings.plan_cancel = None;
+                            settings.busy = false;
+                            settings.plan_welcome = !retry
+                                && result.is_ok()
+                                && profile.chatgpt_credential_reference.is_some()
+                                && !cancelled.load(std::sync::atomic::Ordering::Acquire);
+                            if settings.edit_generation == edit_generation
+                                && !cancelled.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                settings.profile = profile.clone();
+                                settings.dirty = false;
+                                settings.key = Default::default();
+                            }
+                            settings.error = result.as_ref().err().cloned();
+                        } else if !settings.dirty {
+                            settings.profile = profile.clone();
+                        }
+                    }
+                }
+                Task::none()
+            }
             Message::AssistantSettingsFinished {
                 window,
                 session,
@@ -3296,6 +3532,9 @@ impl NativeDesktop {
                 match result {
                     Ok(profile) => {
                         settings.saved_profile = profile.clone();
+                        settings.plan_requests_blocked = profile.authentication
+                            == parchmint_preferences::AssistantAuthentication::ChatGptPlan
+                            && profile.chatgpt_credential_reference.is_none();
                         if !removing_key && settings.edit_generation == edit_generation {
                             settings.profile = profile.clone();
                             settings.key = Default::default();
@@ -3452,19 +3691,16 @@ impl NativeDesktop {
                         if thread.draft == pending.prompt {
                             thread.clear_draft();
                         }
-                        thread
-                            .interrupted_prompts
-                            .retain(|prompt| prompt != &pending.prompt);
+                        thread.forget_interrupted(&pending.prompt, pending.mode);
                         thread.turns.push(crate::project_workspace::AssistantTurn {
+                            mode: pending.mode,
                             question: pending.prompt,
                             result,
                         });
                         thread.error = None;
                     }
                     Err(error) => {
-                        if !thread.interrupted_prompts.contains(&pending.prompt) {
-                            thread.interrupted_prompts.push(pending.prompt);
-                        }
+                        thread.remember_interrupted(pending.prompt, pending.mode);
                         thread.error = Some(error);
                     }
                 }
@@ -6741,11 +6977,54 @@ impl NativeDesktop {
         message: ProjectSurfaceMessage,
         draft_initialization: bool,
     ) -> Task<Message> {
+        if matches!(
+            &message,
+            ProjectSurfaceMessage::Project(ProjectMessage::DisconnectChatGptPlan)
+        ) {
+            let Some(expected) = self.windows.get(&id).and_then(|window| match window {
+                NativeWindow::Project(state) => state
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.assistant_settings().saved_profile.clone()),
+                _ => None,
+            }) else {
+                return Task::none();
+            };
+            if let Err(error) = self.callbacks.begin_chatgpt_disconnect(expected) {
+                if let Some(NativeWindow::Project(state)) = self.windows.get_mut(&id)
+                    && let Some(workspace) = state.workspace.as_mut()
+                {
+                    workspace.assistant_settings_mut().error = Some(error);
+                }
+                return Task::none();
+            }
+            for window_state in self.windows.values_mut() {
+                if let NativeWindow::Project(state) = window_state
+                    && let Some(workspace) = state.workspace.as_mut()
+                {
+                    workspace.assistant_settings_mut().plan_requests_blocked = true;
+                    workspace.cancel_chatgpt_sign_in();
+                    workspace.cancel_assistant_requests();
+                    if let Err(error) = Self::queue_assistant_conversation(state)
+                        && let Some(workspace) = state.workspace.as_mut()
+                    {
+                        workspace.set_assistant_history_error(Some(error));
+                    }
+                }
+            }
+        }
         if self.closing_windows.contains(&id)
             && matches!(
                 &message,
                 ProjectSurfaceMessage::Project(
-                    ProjectMessage::SetAssistantDraft { .. }
+                    ProjectMessage::ConnectChatGptPlan
+                        | ProjectMessage::RetryChatGptPlan
+                        | ProjectMessage::BeginChatGptAccountConnection(_)
+                        | ProjectMessage::BeginChatGptPlanConnection
+                        | ProjectMessage::RestoreAssistantRequest { .. }
+                        | ProjectMessage::AskWithDocumentNotes
+                        | ProjectMessage::SelectAssistantTab(_)
+                        | ProjectMessage::SetAssistantDraft { .. }
                         | ProjectMessage::EditAssistantDraft { .. }
                         | ProjectMessage::UndoAssistantDraft { .. }
                         | ProjectMessage::NewAssistantConversation(_)
@@ -6832,6 +7111,7 @@ impl NativeDesktop {
             if let Some(NativeWindow::Project(state)) = self.windows.get_mut(&id)
                 && let Some(workspace) = state.workspace.as_mut()
             {
+                workspace.cancel_chatgpt_sign_in();
                 workspace.shortcut_settings_mut().shortcut_recording = None;
             }
         }
@@ -7072,10 +7352,8 @@ impl NativeDesktop {
                     .cancelled
                     .store(true, std::sync::atomic::Ordering::Release);
                 thread.progress = Default::default();
-                if pending.edit_origin.is_none()
-                    && !thread.interrupted_prompts.contains(&pending.prompt)
-                {
-                    thread.interrupted_prompts.push(pending.prompt);
+                if pending.edit_origin.is_none() {
+                    thread.remember_interrupted(pending.prompt, pending.mode);
                 }
                 thread.error =
                     Some("Request stopped. The provider may still charge for it.".into());
@@ -7161,6 +7439,139 @@ impl NativeDesktop {
                 workspace.set_assistant_history_error(Some(error));
             }
             return Task::none();
+        }
+
+        if let ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModelPickerOpen(open)) =
+            &message
+        {
+            if !open {
+                return Task::none();
+            }
+            let settings = workspace.assistant_settings_mut();
+            if settings.models_loading {
+                return Task::none();
+            }
+            settings.models_loading = true;
+            settings.models_error = None;
+            let profile = settings.saved_profile.clone();
+            let request_profile = profile.clone();
+            let session = state.project.session;
+            let callbacks = Arc::clone(&self.callbacks);
+            return Task::perform(
+                Self::run_blocking_operation("list AI models", move || {
+                    callbacks.assistant_models(request_profile)
+                }),
+                move |result| Message::AssistantModelsFinished {
+                    window: id,
+                    session,
+                    profile,
+                    result,
+                },
+            );
+        }
+        if let ProjectSurfaceMessage::Project(ProjectMessage::ChooseAssistantModel(model)) =
+            &message
+        {
+            let settings = workspace.assistant_settings_mut();
+            if settings.busy || settings.saved_profile.model == *model {
+                return Task::none();
+            }
+            if settings.models_profile.as_ref() != Some(&settings.saved_profile)
+                || !settings.models.contains(model)
+            {
+                settings.models_error =
+                    Some("Provider settings changed. Reopen the model picker.".into());
+                return Task::none();
+            }
+            settings.busy = true;
+            settings.models_error = None;
+            let profile = settings.saved_profile.clone();
+            let expected = profile.clone();
+            let model = model.clone();
+            let session = state.project.session;
+            let callbacks = Arc::clone(&self.callbacks);
+            return Task::perform(
+                Self::run_blocking_operation("select AI model", move || {
+                    callbacks.choose_assistant_model(profile, model)
+                }),
+                move |result| Message::AssistantModelSelected {
+                    window: id,
+                    session,
+                    expected,
+                    result,
+                },
+            );
+        }
+
+        if matches!(
+            &message,
+            ProjectSurfaceMessage::Project(
+                ProjectMessage::ConnectChatGptPlan
+                    | ProjectMessage::DisconnectChatGptPlan
+                    | ProjectMessage::RetryChatGptPlan
+            )
+        ) {
+            let settings = workspace.assistant_settings_mut();
+            let retry = matches!(
+                &message,
+                ProjectSurfaceMessage::Project(ProjectMessage::RetryChatGptPlan)
+            );
+            let connect = matches!(
+                &message,
+                ProjectSurfaceMessage::Project(ProjectMessage::ConnectChatGptPlan)
+            );
+            if (settings.busy && (connect || retry || settings.plan_cancel.is_none()))
+                || (connect && !settings.confirm_chatgpt)
+            {
+                return Task::none();
+            }
+            settings.confirm_chatgpt = false;
+            settings.busy = true;
+            settings.error = None;
+            let expected = settings.saved_profile.clone();
+            let account_key = settings.pending_plan_account.clone();
+            let edit_generation = settings.edit_generation;
+            let session = state.project.session;
+            let capability = state.project.window;
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            settings.plan_cancel = Some(cancelled.clone());
+            let request_cancelled = cancelled.clone();
+            let completion_expected = expected.clone();
+            let callbacks = Arc::clone(&self.callbacks);
+            return Task::perform(
+                Self::run_blocking_operation("connect ChatGPT plan", move || {
+                    let result = if connect {
+                        callbacks.connect_chatgpt_plan(
+                            capability,
+                            expected,
+                            account_key,
+                            request_cancelled,
+                        )
+                    } else if retry {
+                        callbacks.retry_chatgpt_plan(expected)
+                    } else {
+                        callbacks.disconnect_chatgpt_plan(expected)
+                    };
+                    let profile = callbacks.assistant_preferences();
+                    Ok((result, profile))
+                }),
+                move |outcome| {
+                    let (result, profile) = match outcome {
+                        Ok((result, profile)) => (result, Some(profile)),
+                        Err(error) => (Err(error), None),
+                    };
+                    Message::AssistantPlanFinished {
+                        retry,
+                        expected: completion_expected.clone(),
+                        window: id,
+                        session,
+                        edit_generation,
+                        cancelled: cancelled.clone(),
+                        profile,
+                        result,
+                    }
+                },
+            );
         }
 
         if matches!(
@@ -7643,6 +8054,9 @@ impl NativeDesktop {
                 let persist_research_draft = matches!(
                     &message,
                     ProjectMessage::BeginResearchImport { .. }
+                        | ProjectMessage::RestoreAssistantRequest { .. }
+                        | ProjectMessage::AskWithDocumentNotes
+                        | ProjectMessage::SelectAssistantTab(_)
                         | ProjectMessage::NewAssistantConversation(_)
                         | ProjectMessage::SelectAssistantConversation { .. }
                         | ProjectMessage::CommitAssistantConversationRename { .. }
@@ -13243,9 +13657,6 @@ impl NativeDesktop {
     ) -> Task<Message> {
         use crate::AssistantDockTab;
         let proposal = state.workspace.as_ref().and_then(|workspace| {
-            if workspace.assistant_tab() != AssistantDockTab::Check {
-                return None;
-            }
             let thread = workspace.assistant_thread(AssistantDockTab::Check)?;
             (thread.id == conversation_id && thread.pending.is_none())
                 .then(|| thread.edit_proposal.clone())
@@ -13416,9 +13827,6 @@ impl NativeDesktop {
         let Some(workspace) = state.workspace.as_ref() else {
             return Task::none();
         };
-        if workspace.assistant_tab() != crate::AssistantDockTab::Check {
-            return Task::none();
-        }
         let Some(mut origin) =
             workspace.check_edit_origin(conversation_id, turn, finding, evidence)
         else {
@@ -13496,6 +13904,7 @@ impl NativeDesktop {
         thread.next_request = thread.next_request.saturating_add(1);
         let request_id = thread.next_request;
         thread.pending = Some(crate::project_workspace::AssistantPending {
+            mode: crate::AssistantDockTab::Check,
             id: request_id,
             prompt: "Propose edit".into(),
             cancelled: cancelled.clone(),
@@ -13595,6 +14004,15 @@ impl NativeDesktop {
             crate::AssistantDockTab::Research => AssistantMode::Research,
             crate::AssistantDockTab::Notes => return Task::none(),
         };
+        if workspace.assistant_settings().plan_requests_blocked {
+            state
+                .workspace
+                .as_mut()
+                .unwrap()
+                .assistant_thread_mut(tab)
+                .error = Some("ChatGPT requests are paused. Reconnect in Settings.".into());
+            return Task::none();
+        }
         let Some(thread) = workspace.assistant_thread(tab) else {
             return Task::none();
         };
@@ -13603,8 +14021,10 @@ impl NativeDesktop {
         {
             return Task::none();
         }
-        let selection_only = thread.selection_only;
-        let explicit_notes = thread.explicit_notes;
+        let selection_only = mode != AssistantMode::Research && thread.selection_only;
+        let explicit_notes = (mode == AssistantMode::Ask)
+            .then_some(thread.explicit_notes)
+            .flatten();
         let prompt = if thread.draft.trim().is_empty() {
             crate::project_workspace::DEFAULT_CHECK_PROMPT.to_owned()
         } else {
@@ -13613,8 +14033,13 @@ impl NativeDesktop {
         let history = thread
             .turns
             .iter()
+            .filter(|turn| {
+                mode != AssistantMode::Research && turn.mode != crate::AssistantDockTab::Research
+            })
             .rev()
             .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
             .rev()
             .map(|turn| parchmint_ui_api::AssistantHistoryTurn {
                 question: turn.question.clone(),
@@ -13623,7 +14048,9 @@ impl NativeDesktop {
                 notes_derived: turn.result.notes_derived,
             })
             .collect();
-        let target_id = if mode == AssistantMode::Check {
+        let target_id = if mode == AssistantMode::Research {
+            None
+        } else if mode == AssistantMode::Check {
             workspace.inspector_node_id().map(str::to_owned)
         } else {
             workspace
@@ -13642,24 +14069,28 @@ impl NativeDesktop {
                 .map(|id| stable_id_bytes(id).map(parchmint_domain::NodeId::from_bytes))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let (pinned_context, excluded_context, context_scope) = match (
-            parse_context(&thread.pinned_context),
-            parse_context(&thread.excluded_context),
-            thread
-                .context_scope
-                .as_deref()
-                .map(stable_id_bytes)
-                .transpose(),
-        ) {
-            (Ok(pinned), Ok(excluded), Ok(scope)) => (
-                pinned,
-                excluded,
-                scope.map(parchmint_domain::NodeId::from_bytes),
-            ),
-            _ => {
-                state.workspace.as_mut().unwrap().assistant_thread_mut(tab).error =
+        let (pinned_context, excluded_context, context_scope) = if mode == AssistantMode::Research {
+            (Vec::new(), Vec::new(), None)
+        } else {
+            match (
+                parse_context(&thread.pinned_context),
+                parse_context(&thread.excluded_context),
+                thread
+                    .context_scope
+                    .as_deref()
+                    .map(stable_id_bytes)
+                    .transpose(),
+            ) {
+                (Ok(pinned), Ok(excluded), Ok(scope)) => (
+                    pinned,
+                    excluded,
+                    scope.map(parchmint_domain::NodeId::from_bytes),
+                ),
+                _ => {
+                    state.workspace.as_mut().unwrap().assistant_thread_mut(tab).error =
                     Some("A saved context item is invalid. Remove it from Project context before trying again.".into());
-                return Task::none();
+                    return Task::none();
+                }
             }
         };
         if mode == AssistantMode::Check && target.is_none() {
@@ -13974,6 +14405,7 @@ impl NativeDesktop {
         let progress = Arc::new(std::sync::Mutex::new(String::new()));
         thread.progress = progress.clone();
         thread.pending = Some(crate::project_workspace::AssistantPending {
+            mode: tab,
             id: request_id,
             prompt: prompt.clone(),
             cancelled: cancelled.clone(),
@@ -14485,6 +14917,9 @@ impl NativeDesktop {
         let Some(NativeWindow::Project(mut state)) = self.windows.remove(&window) else {
             return Task::none();
         };
+        if let Some(workspace) = state.workspace.as_ref() {
+            workspace.cancel_chatgpt_sign_in();
+        }
         let mut sessions = Vec::new();
         for (_, binding) in std::mem::take(&mut state.editor_bindings) {
             let session = binding.session();
@@ -14966,6 +15401,11 @@ impl NativeDesktop {
     }
 
     fn close_window(&mut self, id: window::Id) -> Task<Message> {
+        if let Some(NativeWindow::Project(state)) = self.windows.get(&id)
+            && let Some(workspace) = state.workspace.as_ref()
+        {
+            workspace.cancel_chatgpt_sign_in();
+        }
         let Some(window) = self.windows.get(&id) else {
             return Task::none();
         };
@@ -15154,6 +15594,11 @@ impl NativeDesktop {
 
     fn finish_close(&mut self, id: window::Id) -> Task<Message> {
         self.closing_windows.remove(&id);
+        if let Some(NativeWindow::Project(state)) = self.windows.get(&id)
+            && let Some(workspace) = state.workspace.as_ref()
+        {
+            workspace.cancel_chatgpt_sign_in();
+        }
         let removed = self.windows.remove(&id);
         match removed {
             Some(NativeWindow::Project(mut state)) => {
@@ -17554,6 +17999,7 @@ mod tests {
             session: None,
         };
         thread.pending = Some(crate::project_workspace::AssistantPending {
+            mode: crate::AssistantDockTab::Ask,
             id: 1,
             prompt: "Propose edit".into(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -17637,6 +18083,7 @@ mod tests {
         let first_id = thread.id.clone();
         thread.draft = "First question".into();
         thread.pending = Some(crate::project_workspace::AssistantPending {
+            mode: crate::AssistantDockTab::Ask,
             id: 1,
             prompt: "First question".into(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -17648,6 +18095,7 @@ mod tests {
         second.draft = "Second draft".into();
         let second_id = second.id.clone();
         second.pending = Some(crate::project_workspace::AssistantPending {
+            mode: crate::AssistantDockTab::Ask,
             id: 1,
             prompt: "Second question".into(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -17714,6 +18162,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         workspace.assistant_thread_mut(tab).pending =
             Some(crate::project_workspace::AssistantPending {
+                mode: crate::AssistantDockTab::Ask,
                 id: 2,
                 prompt: "Pending".into(),
                 cancelled: cancelled.clone(),
@@ -17754,6 +18203,93 @@ mod tests {
     }
 
     #[test]
+    fn closing_window_cancels_a_pending_plan_sign_in() {
+        let project = legacy_project(PathBuf::from("/tmp/plan-close.parchmint"), 281);
+        let (mut desktop, _) = NativeDesktop::boot(NativeDesktopStartup {
+            appearance: ResolvedAppearance::Light,
+            appearance_mode: AppearanceMode::System,
+            recent_projects: Vec::new(),
+            projects: vec![project.clone()],
+            locked_project: None,
+            capture: None,
+            callbacks: Arc::new(RecordingCallbacks::opening(NativeProjectOpenResult::Locked)),
+        });
+        let window = desktop.project_windows[&project.window];
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        install_fixture_workspace(&mut desktop, window)
+            .workspace
+            .as_mut()
+            .unwrap()
+            .assistant_settings_mut()
+            .plan_cancel = Some(token.clone());
+        let _ = desktop.close_window(window);
+        assert!(token.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn global_disconnect_refreshes_other_windows_after_origin_closed() {
+        let origin = legacy_project(PathBuf::from("/tmp/plan-origin.parchmint"), 282);
+        let other = legacy_project(PathBuf::from("/tmp/plan-other.parchmint"), 283);
+        let (mut desktop, _) = NativeDesktop::boot(NativeDesktopStartup {
+            appearance: ResolvedAppearance::Light,
+            appearance_mode: AppearanceMode::System,
+            recent_projects: Vec::new(),
+            projects: vec![origin.clone(), other.clone()],
+            locked_project: None,
+            capture: None,
+            callbacks: Arc::new(RecordingCallbacks::opening(NativeProjectOpenResult::Locked)),
+        });
+        let origin_window = desktop.project_windows[&origin.window];
+        let other_window = desktop.project_windows[&other.window];
+        let mut expected = parchmint_preferences::AssistantPreferences::default();
+        expected.authentication = parchmint_preferences::AssistantAuthentication::ChatGptPlan;
+        expected.chatgpt_credential_reference = Some("test-connection".into());
+        desktop.assistant_preferences = expected.clone();
+        let state = install_fixture_workspace(&mut desktop, other_window);
+        state
+            .workspace
+            .as_mut()
+            .unwrap()
+            .assistant_settings_mut()
+            .saved_profile = expected.clone();
+        desktop.windows.remove(&origin_window);
+        let mut disconnected = expected.clone();
+        disconnected.chatgpt_credential_reference = None;
+        let _ = desktop.update(Message::AssistantPlanFinished {
+            retry: false,
+            expected,
+            window: origin_window,
+            session: origin.session,
+            edit_generation: 0,
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            profile: Some(disconnected.clone()),
+            result: Err("Remote revocation failed; local connection removed".into()),
+        });
+        assert_eq!(desktop.assistant_preferences, disconnected);
+        let NativeWindow::Project(state) = &desktop.windows[&other_window] else {
+            panic!("project")
+        };
+        assert!(
+            state
+                .workspace
+                .as_ref()
+                .unwrap()
+                .assistant_settings()
+                .saved_profile
+                .chatgpt_credential_reference
+                .is_none()
+        );
+        assert!(
+            state
+                .workspace
+                .as_ref()
+                .unwrap()
+                .assistant_settings()
+                .plan_requests_blocked
+        );
+    }
+
+    #[test]
     fn assistant_rejects_stale_results_and_cancellation_keeps_the_draft() {
         let project = legacy_project(PathBuf::from("/tmp/assistant-test.parchmint"), 280);
         let (mut desktop, _) = NativeDesktop::boot(NativeDesktopStartup {
@@ -17778,6 +18314,7 @@ mod tests {
         old_preview.lock().unwrap().push_str("unfinished answer");
         let cancelled = Arc::new(AtomicBool::new(false));
         thread.pending = Some(crate::project_workspace::AssistantPending {
+            mode: crate::AssistantDockTab::Ask,
             id: 5,
             prompt: thread.draft.clone(),
             cancelled: cancelled.clone(),
@@ -17872,6 +18409,7 @@ mod tests {
             .assistant_thread_mut(crate::AssistantDockTab::Ask);
         thread.draft = "Newer draft".into();
         thread.pending = Some(crate::project_workspace::AssistantPending {
+            mode: crate::AssistantDockTab::Ask,
             id: 6,
             prompt: "Submitted question".into(),
             cancelled: Arc::new(AtomicBool::new(false)),

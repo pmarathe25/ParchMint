@@ -983,12 +983,9 @@ pub(crate) fn explorer_rail_with_rename<'a>(
                 .hierarchy_rename()
                 .is_some_and(|(node_id, _)| node_id == item.id);
         let hierarchy_press = (!is_renaming).then(|| match item.kind {
-            HierarchyRowKind::Root => {
-                ProjectSurfaceMessage::Project(ProjectMessage::SelectHierarchy {
-                    node_id: item.id.to_owned(),
-                    gesture: SelectionGesture::Replace,
-                })
-            }
+            HierarchyRowKind::Root => ProjectSurfaceMessage::Project(
+                ProjectMessage::SelectAndToggleHierarchyExpanded(item.id.to_owned()),
+            ),
             HierarchyRowKind::Document => ProjectSurfaceMessage::Project(
                 ProjectMessage::PreviewHierarchyNode(item.id.to_owned()),
             ),
@@ -1056,9 +1053,7 @@ pub(crate) fn explorer_rail_with_rename<'a>(
                     HierarchyRowKind::Document => Some(ProjectSurfaceMessage::Project(
                         ProjectMessage::OpenHierarchyNode(item.id.to_owned()),
                     )),
-                    HierarchyRowKind::Root => Some(ProjectSurfaceMessage::Project(
-                        ProjectMessage::ToggleHierarchyExpanded(item.id.to_owned()),
-                    )),
+                    HierarchyRowKind::Root => None,
                     HierarchyRowKind::Group => None,
                 },
                 ProjectSurfaceMessage::Project(ProjectMessage::BeginHierarchyDrag {
@@ -4200,11 +4195,7 @@ fn settings_content<'a>(
         SettingsCategory::AiAssistant => {
             use parchmint_preferences::{AssistantAuthentication, AssistantProvider};
             let state = workspace.assistant_settings();
-            let mut content = column![
-                page_title("AI assistant"),
-                components::muted_label("Project context → provider")
-            ]
-            .spacing(12);
+            let mut content = column![page_title("AI assistant")].spacing(12);
             let mut providers = row![].spacing(8);
             for (provider, label) in [
                 (AssistantProvider::OpenAi, "OpenAI"),
@@ -4222,14 +4213,299 @@ fn settings_content<'a>(
                         }),
                 );
             }
-            content = content.push(providers).push(text("Model").size(13)).push(
-                text_input("Model identifier", &state.profile.model)
-                    .on_input(|value| {
-                        ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModel(value))
-                    })
-                    .padding(8)
-                    .size(14),
-            );
+            content = content.push(providers);
+            if state.profile.provider == AssistantProvider::OpenAi {
+                let connected = state.saved_profile.authentication
+                    == AssistantAuthentication::ChatGptPlan
+                    && state.saved_profile.chatgpt_credential_reference.is_some();
+                if state.plan_cancel.is_some() {
+                    content = content.push(
+                        row![
+                            components::muted_label("Connecting to ChatGPT…"),
+                            button(text("Cancel sign-in").size(12))
+                                .on_press(ProjectSurfaceMessage::Project(
+                                    ProjectMessage::CancelChatGptPlanConnection
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false)
+                                ))
+                        ]
+                        .spacing(8),
+                    );
+                } else if state.confirm_chatgpt {
+                    if let Some(key) = &state.pending_plan_account
+                        && let Some(account) = state
+                            .saved_profile
+                            .chatgpt_account_choices()
+                            .into_iter()
+                            .find(|account| &account.key == key)
+                    {
+                        content = content.push(components::muted_label(format!(
+                            "Reconnect {}",
+                            account.label
+                        )));
+                    }
+                    content = content.push(components::muted_label("Use an eligible ChatGPT plan. Account identity and session tokens are stored locally; signing out removes the connection. Requests and chosen project content go to OpenAI when you send them, under your ChatGPT account and plan limits. This does not enable API-key billing."));
+                    content = content.push(
+                        row![
+                            button(text("Continue with ChatGPT").size(13))
+                                .on_press_maybe((!state.busy).then_some(
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::ConnectChatGptPlan
+                                    )
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Primary,
+                                    interaction(status, false)
+                                )),
+                            button(text("Cancel").size(13))
+                                .on_press(ProjectSurfaceMessage::Project(
+                                    ProjectMessage::CancelChatGptPlanConnection
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false)
+                                )),
+                        ]
+                        .spacing(8),
+                    );
+                    content = content.push(
+                        row![
+                            button(text("OpenAI privacy ↗").size(12))
+                                .on_press(ProjectSurfaceMessage::OpenAssistantSource(
+                                    "https://openai.com/policies/privacy-policy/".into()
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false)
+                                )),
+                            button(text("OpenAI terms ↗").size(12))
+                                .on_press(ProjectSurfaceMessage::OpenAssistantSource(
+                                    "https://openai.com/policies/terms-of-use/".into()
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false)
+                                )),
+                        ]
+                        .spacing(8),
+                    );
+                } else if connected {
+                    content = content.push(components::muted_label(format!(
+                        "Using ChatGPT plan · {}",
+                        state
+                            .saved_profile
+                            .chatgpt_account_label
+                            .as_deref()
+                            .unwrap_or("Connected account")
+                    )));
+                    content = content.push(
+                        row![
+                            button(text("Manage usage ↗").size(12))
+                                .on_press(ProjectSurfaceMessage::OpenAssistantSource(
+                                    "https://chatgpt.com/settings/usage".into()
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false)
+                                )),
+                            button(text("Sign out").size(12))
+                                .on_press_maybe((!state.busy).then_some(
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::DisconnectChatGptPlan
+                                    )
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false)
+                                )),
+                        ]
+                        .spacing(8),
+                    );
+                } else {
+                    if state.saved_profile.chatgpt_registration.is_some()
+                        && state.saved_profile.chatgpt_credential_reference.is_none()
+                    {
+                        content = content.push(components::muted_label(
+                            "Signed in. Enable plan usage in ChatGPT, then reconnect.",
+                        ));
+                        content = content.push(
+                            button(text("Manage usage ↗").size(12))
+                                .on_press(ProjectSurfaceMessage::OpenAssistantSource(
+                                    "https://chatgpt.com/settings/usage".into(),
+                                ))
+                                .style(move |_, status| {
+                                    components::button_style(
+                                        theme,
+                                        ButtonKind::Quiet,
+                                        interaction(status, false),
+                                    )
+                                }),
+                        );
+                    }
+                    content = content.push(
+                        button(text("Continue with ChatGPT…").size(13))
+                            .on_press_maybe((!state.busy).then_some(
+                                ProjectSurfaceMessage::Project(
+                                    ProjectMessage::BeginChatGptPlanConnection,
+                                ),
+                            ))
+                            .style(move |_, status| {
+                                components::button_style(
+                                    theme,
+                                    ButtonKind::Secondary,
+                                    interaction(status, false),
+                                )
+                            }),
+                    );
+                }
+                if !state.busy && !state.confirm_chatgpt {
+                    let accounts = state.saved_profile.chatgpt_account_choices();
+                    if !accounts.is_empty() {
+                        let mut options: Vec<_> = accounts
+                            .into_iter()
+                            .map(|account| {
+                                let selected =
+                                    state.saved_profile.chatgpt_account_binding.as_deref()
+                                        == Some(account.key.as_str());
+                                (
+                                    account.label,
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::BeginChatGptAccountConnection(account.key),
+                                    ),
+                                    selected,
+                                )
+                            })
+                            .collect();
+                        options.push((
+                            "Add another account…".into(),
+                            ProjectSurfaceMessage::Project(
+                                ProjectMessage::BeginChatGptPlanConnection,
+                            ),
+                            false,
+                        ));
+                        let trigger = button(
+                            row![
+                                text("ChatGPT accounts").size(13),
+                                icon_sized(Icon::ChevronDown, 14)
+                            ]
+                            .spacing(4),
+                        )
+                        .on_press(())
+                        .style(move |_, status| {
+                            components::button_style(
+                                theme,
+                                ButtonKind::Quiet,
+                                interaction(status, false),
+                            )
+                        });
+                        content = content.push(crate::action_menu::anchored_menu_with_selection(
+                            trigger.into(),
+                            options,
+                            theme,
+                            300.0,
+                        ));
+                    }
+                }
+                if state.plan_welcome {
+                    content = content.push(components::muted_label("Connected to your ChatGPT plan. Plan limits apply; API-key billing stays off."));
+                    content = content.push(
+                        button(text("Got it").size(12))
+                            .on_press(ProjectSurfaceMessage::Project(
+                                ProjectMessage::DismissChatGptWelcome,
+                            ))
+                            .style(move |_, status| {
+                                components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false),
+                                )
+                            }),
+                    );
+                }
+                if state.profile.authentication == AssistantAuthentication::ChatGptPlan {
+                    content = content.push(
+                        button(text("Use an API key instead…").size(12))
+                            .on_press_maybe((!state.busy).then_some(
+                                ProjectSurfaceMessage::Project(
+                                    ProjectMessage::SetAssistantAuthentication(
+                                        AssistantAuthentication::ApiKey,
+                                    ),
+                                ),
+                            ))
+                            .style(move |_, status| {
+                                components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false),
+                                )
+                            }),
+                    );
+                }
+            }
+            let needs_key = state.profile.authentication == AssistantAuthentication::ApiKey
+                && (state.saved_profile.credential_reference.is_none()
+                    || state.profile.provider != state.saved_profile.provider
+                    || (state.profile.provider == AssistantProvider::OpenAiCompatible
+                        && state.profile.endpoint != state.saved_profile.endpoint));
+            if needs_key {
+                if state.profile.provider == AssistantProvider::OpenAi {
+                    content = content.push(text("Or use an API key").size(13));
+                }
+                let (step, link) = match state.profile.provider {
+                    AssistantProvider::OpenAi => (
+                        "1. Create a project key with model read, model request, and Responses write access.",
+                        Some((
+                            "Open OpenAI API keys",
+                            "https://platform.openai.com/api-keys",
+                        )),
+                    ),
+                    AssistantProvider::Anthropic => (
+                        "1. Create an API key in the Claude Console.",
+                        Some((
+                            "Open Claude API keys",
+                            "https://platform.claude.com/settings/keys",
+                        )),
+                    ),
+                    AssistantProvider::OpenAiCompatible => {
+                        ("1. Get an API key and endpoint from your provider.", None)
+                    }
+                };
+                let mut setup = column![
+                    components::muted_label(step),
+                    components::muted_label("2. Enter a model and key below, then save."),
+                ]
+                .spacing(4);
+                if let Some((label, url)) = link {
+                    setup = setup.push(
+                        button(
+                            row![
+                                text(label).size(12).color(theme.palette().accent),
+                                text("↗").size(12).color(theme.palette().accent),
+                            ]
+                            .spacing(4)
+                            .align_y(iced::alignment::Vertical::Center),
+                        )
+                        .on_press(ProjectSurfaceMessage::OpenAssistantSource(url.to_owned()))
+                        .style(move |_, status| {
+                            components::button_style(
+                                theme,
+                                ButtonKind::Quiet,
+                                interaction(status, false),
+                            )
+                        }),
+                    );
+                }
+                content = content.push(setup);
+            }
             if state.profile.provider == AssistantProvider::OpenAiCompatible {
                 content = content
                     .push(text("API endpoint").size(13))
@@ -4299,8 +4575,31 @@ fn settings_content<'a>(
                             }),
                     );
             }
-            content = content.push(
-                button(text("Usage settings").size(13))
+            content = content.push(text("Model").size(13)).push(
+                text_input("Model identifier", &state.profile.model)
+                    .on_input(|value| {
+                        ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModel(value))
+                    })
+                    .padding(8)
+                    .size(14),
+            );
+            if state.profile.authentication != AssistantAuthentication::ChatGptPlan {
+                content = content.push(
+                    button(
+                        row![
+                            text("Usage settings").size(13),
+                            icon_sized(
+                                if state.show_budget {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                14,
+                            ),
+                        ]
+                        .spacing(4)
+                        .align_y(iced::alignment::Vertical::Center),
+                    )
                     .on_press(ProjectSurfaceMessage::Project(
                         ProjectMessage::ToggleAssistantBudget,
                     ))
@@ -4311,49 +4610,50 @@ fn settings_content<'a>(
                             interaction(status, false),
                         )
                     }),
-            );
-            if state.show_budget {
-                if state.profile.provider != AssistantProvider::OpenAi
-                    || state.profile.model.trim() != "gpt-6.1-terra"
-                {
-                    content = content.push(components::muted_label(
-                        "Cost limit unavailable for this model",
-                    ));
+                );
+                if state.show_budget {
+                    if state.profile.provider != AssistantProvider::OpenAi
+                        || state.profile.model.trim() != "gpt-6.1-terra"
+                    {
+                        content = content.push(components::muted_label(
+                            "Cost limit unavailable for this model",
+                        ));
+                    }
+                    content = content
+                        .push(text("ParchMint monthly limit (USD)").size(13))
+                        .push(
+                            text_input("80.00", &state.budget_draft)
+                                .on_input(|value| {
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::SetAssistantBudget(value),
+                                    )
+                                })
+                                .padding(8)
+                                .size(13),
+                        )
+                        .push(text("Warning amount (USD)").size(13))
+                        .push(
+                            text_input("60.00", &state.warning_draft)
+                                .on_input(|value| {
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::SetAssistantWarning(value),
+                                    )
+                                })
+                                .padding(8)
+                                .size(13),
+                        )
+                        .push(text("Reset day of month (UTC, 1–28)").size(13))
+                        .push(
+                            text_input("1", &state.reset_draft)
+                                .on_input(|value| {
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::SetAssistantResetDay(value),
+                                    )
+                                })
+                                .padding(8)
+                                .size(13),
+                        );
                 }
-                content = content
-                    .push(text("ParchMint monthly limit (USD)").size(13))
-                    .push(
-                        text_input("80.00", &state.budget_draft)
-                            .on_input(|value| {
-                                ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantBudget(
-                                    value,
-                                ))
-                            })
-                            .padding(8)
-                            .size(13),
-                    )
-                    .push(text("Warning amount (USD)").size(13))
-                    .push(
-                        text_input("60.00", &state.warning_draft)
-                            .on_input(|value| {
-                                ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantWarning(
-                                    value,
-                                ))
-                            })
-                            .padding(8)
-                            .size(13),
-                    )
-                    .push(text("Reset day of month (UTC, 1–28)").size(13))
-                    .push(
-                        text_input("1", &state.reset_draft)
-                            .on_input(|value| {
-                                ProjectSurfaceMessage::Project(
-                                    ProjectMessage::SetAssistantResetDay(value),
-                                )
-                            })
-                            .padding(8)
-                            .size(13),
-                    );
             }
             if let Some(error) = &state.error {
                 content = content.push(text(error).size(13).color(theme.palette().error));
@@ -5837,28 +6137,53 @@ fn inspector<'a>(
     compact: bool,
 ) -> Element<'a, ProjectSurfaceMessage> {
     let selected = workspace.inspector_node_id();
-    let mut tabs = row![].spacing(2);
-    for tab in [
-        AssistantDockTab::Ask,
-        AssistantDockTab::Check,
-        AssistantDockTab::Research,
-        AssistantDockTab::Notes,
+    let notes_active = workspace.assistant_tab() == AssistantDockTab::Notes;
+    let mut tabs = row![].spacing(4);
+    for (label, active, tab) in [
+        ("Assistant", !notes_active, workspace.last_assistant_tab()),
+        ("Notes", notes_active, AssistantDockTab::Notes),
     ] {
-        let active = workspace.assistant_tab() == tab;
         tabs = tabs.push(
-            button(text(tab.label()).size(12))
-                .width(Length::Fill)
-                .padding([6, 2])
-                .on_press(ProjectSurfaceMessage::Project(
-                    ProjectMessage::SelectAssistantTab(tab),
-                ))
-                .style(move |_, status| flat_selection_button_style(theme, status, active)),
+            column![
+                harness_target::target(
+                    if tab == AssistantDockTab::Notes {
+                        HarnessTarget::NotesNavigation
+                    } else {
+                        HarnessTarget::AssistantNavigation
+                    },
+                    button(text(label).size(u32::from(UI_TAB.size)))
+                        .width(Length::Fill)
+                        .padding([6, 2])
+                        .on_press(ProjectSurfaceMessage::Project(
+                            ProjectMessage::SelectAssistantTab(tab)
+                        ))
+                        .style(move |_, status| components::button_style(
+                            theme,
+                            ButtonKind::Quiet,
+                            interaction(status, false)
+                        )),
+                ),
+                container(Space::new().height(2))
+                    .width(Length::Fill)
+                    .style(move |_| iced::widget::container::Style {
+                        background: active.then_some(Background::Color(theme.palette().accent)),
+                        ..Default::default()
+                    }),
+            ]
+            .width(Length::Fill),
         );
     }
     let content = if workspace.assistant_tab() != AssistantDockTab::Notes {
         let profile = &workspace.assistant_settings().saved_profile;
-        let configured = profile.credential_reference.is_some()
-            || profile.authentication == parchmint_preferences::AssistantAuthentication::None;
+        let configured = match profile.authentication {
+            parchmint_preferences::AssistantAuthentication::ChatGptPlan => {
+                profile.chatgpt_credential_reference.is_some()
+            }
+            parchmint_preferences::AssistantAuthentication::ApiKey => {
+                profile.credential_reference.is_some()
+            }
+            parchmint_preferences::AssistantAuthentication::None => true,
+        };
         assistant_thread_surface(workspace, theme, configured)
     } else if let Some(selected) = selected {
         let title = workspace.explorer().title(selected).unwrap_or("Untitled");
@@ -5944,14 +6269,16 @@ fn inspector<'a>(
                     card = card.push(components::muted_label(document_title.clone()));
                 }
                 card = card.push(
-                    row![
-                        crate::iced_editor_surface::note_quote(quote.clone(), theme, 52.0),
-                        delete,
-                    ]
-                    .spacing(4)
-                    .align_y(iced::alignment::Vertical::Center),
+                    row![container(note_body).width(Length::Fill), delete,]
+                        .spacing(4)
+                        .align_y(iced::alignment::Vertical::Top),
                 );
-                card = card.push(note_body);
+                card = card.push(
+                    container(components::muted_label(quote.clone()))
+                        .width(Length::Fill)
+                        .max_height(52)
+                        .clip(true),
+                );
                 notes = notes.push(
                     mouse_area(
                         container(card)
@@ -5996,6 +6323,26 @@ fn inspector<'a>(
         };
         column![
             heading,
+            button(text("Ask with open document notes…").size(12))
+                .on_press_maybe(
+                    (editor
+                        .pane(crate::EditorPane::Primary)
+                        .active_document()
+                        .is_some()
+                        && workspace
+                            .assistant_thread(AssistantDockTab::Ask)
+                            .is_none_or(
+                                |thread| thread.pending.is_none() && !thread.selection_only
+                            ))
+                    .then_some(ProjectSurfaceMessage::Project(
+                        ProjectMessage::AskWithDocumentNotes
+                    ))
+                )
+                .style(move |_, status| components::button_style(
+                    theme,
+                    ButtonKind::Quiet,
+                    interaction(status, false)
+                )),
             crate::scroll_gate::smooth(scrollable(sections).height(Length::Fill)),
         ]
         .spacing(12)
@@ -6050,6 +6397,42 @@ fn inspector<'a>(
     )
 }
 
+fn assistant_mode_selector<'a>(
+    tab: AssistantDockTab,
+    theme: ParchMintTheme,
+) -> Element<'a, ProjectSurfaceMessage> {
+    let trigger = button(
+        row![
+            text(tab.label()).size(13),
+            icon_sized(Icon::ChevronDown, 14)
+        ]
+        .spacing(4)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .padding([6, 4])
+    .on_press(())
+    .style(move |_, status| {
+        components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+    });
+    let options = [
+        AssistantDockTab::Ask,
+        AssistantDockTab::Check,
+        AssistantDockTab::Research,
+    ]
+    .into_iter()
+    .map(|mode| {
+        (
+            mode.label().to_owned(),
+            ProjectSurfaceMessage::Project(ProjectMessage::SelectAssistantTab(mode)),
+        )
+    })
+    .collect();
+    harness_target::target(
+        HarnessTarget::AssistantMode,
+        crate::action_menu::anchored_menu(trigger.into(), options, theme, 144.0),
+    )
+}
+
 fn assistant_conversation_controls<'a>(
     workspace: &'a ProjectWorkspace,
     tab: AssistantDockTab,
@@ -6063,83 +6446,44 @@ fn assistant_conversation_controls<'a>(
     let quiet = move |_: &iced::Theme, status: iced::widget::button::Status| {
         components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
     };
+    let selector_trigger = button(
+        row![
+            text(selected.to_owned()).size(13).width(Length::Fill),
+            icon_sized(Icon::ChevronDown, 16)
+        ]
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .width(Length::Fill)
+    .on_press(())
+    .style(quiet);
+    let options = choices
+        .into_iter()
+        .map(|choice| {
+            let active = thread.is_some_and(|thread| thread.id == choice.id);
+            (
+                choice.label,
+                ProjectSurfaceMessage::Project(ProjectMessage::SelectAssistantConversation {
+                    tab,
+                    id: choice.id,
+                }),
+                active,
+            )
+        })
+        .collect();
     let selector = harness_target::target(
         HarnessTarget::AssistantConversationPicker,
-        button(
-            row![
-                text(selected.to_owned()).size(13).width(Length::Fill),
-                icon_sized(Icon::ChevronDown, 16)
-            ]
-            .align_y(iced::alignment::Vertical::Center),
-        )
-        .width(Length::Fill)
-        .on_press(ProjectSurfaceMessage::Project(
-            ProjectMessage::ToggleAssistantConversationList(tab),
-        ))
-        .style(quiet),
+        crate::action_menu::anchored_menu_with_selection(
+            selector_trigger.into(),
+            options,
+            theme,
+            240.0,
+        ),
     );
-    let mut controls = column![
-        row![
-            selector,
-            stationary_tooltip::tooltip(
-                harness_target::target(
-                    HarnessTarget::AssistantNewConversation,
-                    button(text("+").size(17))
-                        .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::NewAssistantConversation(tab)
-                        ))
-                        .style(quiet)
-                ),
-                container(text("New conversation").size(12)).padding([4, 6]),
-                components::surface(theme, Surface::Elevated, Interaction::Rest)
-            ),
-            stationary_tooltip::tooltip(
-                harness_target::target(
-                    HarnessTarget::AssistantConversationMenu,
-                    button(text("⋯").size(17))
-                        .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::ToggleAssistantConversationMenu(tab)
-                        ))
-                        .style(quiet)
-                ),
-                container(text("Conversation options").size(12)).padding([4, 6]),
-                components::surface(theme, Surface::Elevated, Interaction::Rest)
-            ),
-        ]
-        .spacing(4)
-        .align_y(iced::alignment::Vertical::Center)
-    ]
-    .spacing(6);
-    if thread.is_some_and(|thread| thread.list_open) {
-        let height = (choices.len().min(5) as f32 * 32.0).max(32.0);
-        let mut list = column![].spacing(2);
-        for choice in choices {
-            let selected = thread.is_some_and(|thread| thread.id == choice.id);
-            list = list.push(
-                button(text(choice.label).size(12))
-                    .width(Length::Fill)
-                    .on_press(ProjectSurfaceMessage::Project(
-                        ProjectMessage::SelectAssistantConversation { tab, id: choice.id },
-                    ))
-                    .style(move |_, status| {
-                        components::button_style(
-                            theme,
-                            ButtonKind::Quiet,
-                            interaction(status, selected),
-                        )
-                    }),
-            );
-        }
-        controls = controls.push(crate::scroll_gate::smooth(
-            scrollable(list).height(Length::Fixed(height)),
-        ));
-    }
-    if let Some(thread) = thread
-        && thread.menu_open
-    {
+    let mut menu = column![].spacing(6);
+    if let Some(thread) = thread {
         if thread.renaming {
             let rename_id = thread.id.clone();
-            controls = controls.push(
+            menu = menu.push(
                 row![
                     harness_target::target(
                         HarnessTarget::AssistantConversationName,
@@ -6173,9 +6517,14 @@ fn assistant_conversation_controls<'a>(
                 .spacing(4),
             );
         } else if thread.confirming_delete {
-            controls = controls.push(
+            menu = menu.push(text(format!("Delete {}?", thread.title)).size(12));
+            menu = menu.push(
                 row![
-                    text("Delete conversation?").size(12),
+                    button(text("Cancel").size(12))
+                        .on_press(ProjectSurfaceMessage::Project(
+                            ProjectMessage::CancelAssistantConversationDelete(tab)
+                        ))
+                        .style(quiet),
                     button(text("Delete").size(12))
                         .on_press(ProjectSurfaceMessage::Project(
                             ProjectMessage::ConfirmAssistantConversationDelete {
@@ -6183,12 +6532,11 @@ fn assistant_conversation_controls<'a>(
                                 conversation_id: thread.id.clone()
                             }
                         ))
-                        .style(quiet),
-                    button(text("Cancel").size(12))
-                        .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::CancelAssistantConversationDelete(tab)
-                        ))
-                        .style(quiet),
+                        .style(move |_, status| components::button_style(
+                            theme,
+                            ButtonKind::Destructive,
+                            interaction(status, false)
+                        )),
                 ]
                 .spacing(4),
             );
@@ -6197,24 +6545,59 @@ fn assistant_conversation_controls<'a>(
                 .research_import
                 .as_ref()
                 .is_some_and(|draft| draft.pending || draft.uncertain);
-            controls = controls.push(
-                row![
+            menu = menu.push(
+                column![
                     button(text("Rename").size(12))
+                        .width(Length::Fill)
                         .on_press(ProjectSurfaceMessage::Project(
                             ProjectMessage::BeginAssistantConversationRename(tab)
                         ))
                         .style(quiet),
                     button(text("Delete").size(12))
+                        .width(Length::Fill)
                         .on_press_maybe(delete_enabled.then_some(ProjectSurfaceMessage::Project(
                             ProjectMessage::BeginAssistantConversationDelete(tab)
                         )))
                         .style(quiet),
                 ]
-                .spacing(4),
+                .spacing(2),
             );
         }
     }
-    controls
+    column![
+        row![
+            assistant_mode_selector(tab, theme),
+            selector,
+            stationary_tooltip::tooltip(
+                harness_target::target(
+                    HarnessTarget::AssistantNewConversation,
+                    button(text("+").size(17))
+                        .on_press(ProjectSurfaceMessage::Project(
+                            ProjectMessage::NewAssistantConversation(tab)
+                        ))
+                        .style(quiet)
+                ),
+                container(text("New conversation").size(12)).padding([4, 6]),
+                components::surface(theme, Surface::Elevated, Interaction::Rest)
+            ),
+            stationary_tooltip::tooltip(
+                harness_target::target(
+                    HarnessTarget::AssistantConversationMenu,
+                    crate::action_menu::panel(
+                        button(text("⋯").size(17)).on_press(()).style(quiet).into(),
+                        menu.into(),
+                        theme,
+                        240.0,
+                    )
+                ),
+                container(text("Conversation options").size(12)).padding([4, 6]),
+                components::surface(theme, Surface::Elevated, Interaction::Rest)
+            ),
+        ]
+        .spacing(4)
+        .align_y(iced::alignment::Vertical::Center)
+    ]
+    .spacing(6)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6234,17 +6617,159 @@ impl std::fmt::Display for AssistantScopeChoice {
     }
 }
 
+fn assistant_context_panel_toggled(open: bool) -> ProjectSurfaceMessage {
+    ProjectSurfaceMessage::Project(ProjectMessage::SetActiveAssistantContextControls(open))
+}
+
+fn assistant_model_picker_toggled(open: bool) -> ProjectSurfaceMessage {
+    ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModelPickerOpen(open))
+}
+
+fn assistant_model_picker<'a>(
+    workspace: &'a ProjectWorkspace,
+    theme: ParchMintTheme,
+) -> Element<'a, ProjectSurfaceMessage> {
+    let settings = workspace.assistant_settings();
+    let selected = &settings.saved_profile.model;
+    let trigger = button(
+        row![
+            container(text(selected).size(12).wrapping(text::Wrapping::None))
+                .max_width(190)
+                .clip(true),
+            icon_sized(Icon::ChevronDown, 14)
+        ]
+        .spacing(4)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .padding([5, 4])
+    .on_press(())
+    .style(move |_, status| {
+        components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+    });
+    let mut items = column![].spacing(2);
+    if settings.models_loading {
+        items = items.push(components::muted_label("Loading models…"));
+    } else if let Some(error) = &settings.models_error {
+        items = items.push(components::muted_label(error.clone()));
+    } else {
+        if !settings.models.is_empty() {
+            items = items.push(
+                text_input("Find a model", &settings.model_filter)
+                    .on_input(|value| {
+                        ProjectSurfaceMessage::Project(ProjectMessage::FilterAssistantModels(value))
+                    })
+                    .padding(6)
+                    .size(12),
+            );
+        }
+        let filter = settings.model_filter.to_lowercase();
+        let matches = settings
+            .models
+            .iter()
+            .filter(|model| model.to_lowercase().contains(&filter));
+        let mut count = 0;
+        for model in matches.take(100) {
+            count += 1;
+            let active = model == selected;
+            items = items.push(
+                button(text(model.clone()).size(12))
+                    .width(Length::Fill)
+                    .on_press(ProjectSurfaceMessage::Project(
+                        ProjectMessage::ChooseAssistantModel(model.clone()),
+                    ))
+                    .style(move |_, status| {
+                        components::button_style(
+                            theme,
+                            ButtonKind::Quiet,
+                            interaction(status, active),
+                        )
+                    }),
+            );
+        }
+        if count == 0 {
+            items = items.push(components::muted_label("No models found"));
+        } else if count == 100 {
+            items = items.push(components::muted_label("Search for more models"));
+        }
+    }
+    items = items.push(iced::widget::rule::horizontal(1)).push(
+        button(
+            row![
+                text("Model settings").size(12),
+                icon_sized(Icon::ChevronRight, 12)
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .on_press(ProjectSurfaceMessage::OpenAssistantSettings)
+        .style(move |_, status| {
+            components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+        }),
+    );
+    harness_target::target(
+        HarnessTarget::AssistantModelPicker,
+        crate::action_menu::panel_with_dismiss(
+            trigger.into(),
+            container(crate::scroll_gate::smooth(scrollable(items)))
+                .max_height(260)
+                .into(),
+            theme,
+            260.0,
+            assistant_model_picker_toggled,
+            |message| {
+                matches!(
+                    message,
+                    ProjectSurfaceMessage::Project(ProjectMessage::ChooseAssistantModel(_))
+                        | ProjectSurfaceMessage::OpenAssistantSettings
+                )
+            },
+        ),
+    )
+}
+
 fn assistant_thread_surface<'a>(
     workspace: &'a ProjectWorkspace,
     theme: ParchMintTheme,
     configured: bool,
 ) -> iced::widget::Column<'a, ProjectSurfaceMessage> {
     let tab = workspace.assistant_tab();
+    let thread = workspace.assistant_thread(tab);
+    let has_history = (tab == AssistantDockTab::Research
+        && !workspace.active_research_originals().is_empty())
+        || workspace.assistant_conversation_choices(tab).len() > 1
+        || thread.is_some_and(|thread| {
+            !thread.turns.is_empty()
+                || !thread.draft.is_empty()
+                || !thread.interrupted_prompts.is_empty()
+                || thread.pending.is_some()
+                || thread.research_import.is_some()
+                || !thread.auto_title
+        });
+    if !configured && !has_history {
+        return column![
+            assistant_mode_selector(tab, theme),
+            container(
+                column![
+                    text("Set up AI").size(u32::from(UI_HEADING.size)),
+                    components::muted_label("Connect an AI account or API key in Settings."),
+                    button(text("Open Settings").size(13))
+                        .on_press(ProjectSurfaceMessage::OpenAssistantSettings)
+                        .style(move |_, status| components::button_style(
+                            theme,
+                            ButtonKind::Primary,
+                            interaction(status, false)
+                        )),
+                ]
+                .spacing(12)
+            )
+            .padding(iced::Padding::new(0.0).top(12)),
+            Space::new().height(Length::Fill),
+        ]
+        .spacing(8)
+        .height(Length::Fill);
+    }
     let conversation_controls = assistant_conversation_controls(workspace, tab, theme);
-    if configured
-        && tab == AssistantDockTab::Research
-        && let Some(draft) = workspace.research_import()
-    {
+    if configured && let Some(draft) = workspace.research_import() {
         return column![
             conversation_controls,
             research_import_preview(workspace, draft, theme)
@@ -6252,7 +6777,6 @@ fn assistant_thread_surface<'a>(
         .spacing(10)
         .height(Length::Fill);
     }
-    let thread = workspace.assistant_thread(tab);
     let conversation_id = thread.map_or_else(String::new, |thread| thread.id.clone());
     let mut history = column![].spacing(12);
     if tab == AssistantDockTab::Research {
@@ -6274,14 +6798,26 @@ fn assistant_thread_surface<'a>(
     }
     if let Some(thread) = thread {
         for (index, turn) in thread.turns.iter().enumerate() {
-            if tab != AssistantDockTab::Check
+            let mut turn_content = column![components::muted_label(match turn.mode {
+                AssistantDockTab::Check => "Check",
+                AssistantDockTab::Research => "Web research",
+                _ => "Ask",
+            })]
+            .spacing(6);
+            if turn.mode != AssistantDockTab::Check
                 || turn.question != crate::project_workspace::DEFAULT_CHECK_PROMPT
             {
-                history = history.push(text(&turn.question).size(13));
+                turn_content =
+                    turn_content.push(text(&turn.question).size(u32::from(UI_BODY.size)).font(
+                        Font {
+                            weight: font::Weight::Semibold,
+                            ..Font::with_name(UI_BODY.family)
+                        },
+                    ));
             }
-            history = history.push(assistant_answer_text(&turn.result.response, theme));
+            turn_content = turn_content.push(assistant_answer_text(&turn.result.response, theme));
             if turn.result.check_report_invalid {
-                history = history.push(components::muted_label("Unstructured check"));
+                turn_content = turn_content.push(components::muted_label("Unstructured check"));
             }
             if let Some(report) = &turn.result.check_report {
                 for (finding_index, finding) in report.findings.iter().enumerate() {
@@ -6295,7 +6831,7 @@ fn assistant_thread_surface<'a>(
                         parchmint_assistant_api::CheckCategory::Knowledge => "Knowledge",
                         parchmint_assistant_api::CheckCategory::Other => "Continuity",
                     };
-                    history = history.push(
+                    turn_content = turn_content.push(
                         button(
                             text(format!(
                                 "{} {} · {}",
@@ -6322,7 +6858,7 @@ fn assistant_thread_surface<'a>(
                     );
                     if expanded {
                         if let Some(uncertainty) = &finding.uncertainty {
-                            history = history.push(components::muted_label(uncertainty));
+                            turn_content = turn_content.push(components::muted_label(uncertainty));
                         }
                         for (evidence_index, source) in finding.evidence.iter().enumerate() {
                             let current = workspace.assistant_source_is_current(source);
@@ -6337,27 +6873,31 @@ fn assistant_thread_surface<'a>(
                                 source.title,
                                 if current { "" } else { " · changed" }
                             );
-                            history = history.push(
-                                button(text(label).size(12))
-                                    .on_press_maybe(current.then(|| {
-                                        ProjectSurfaceMessage::Project(
-                                            ProjectMessage::OpenAssistantPassage(Box::new(
-                                                source.clone(),
-                                            )),
-                                        )
-                                    }))
-                                    .style(move |_, status| {
-                                        components::button_style(
-                                            theme,
-                                            ButtonKind::Quiet,
-                                            interaction(status, false),
-                                        )
-                                    }),
+                            turn_content = turn_content.push(
+                                button(
+                                    row![text(label).size(12), icon_sized(Icon::ChevronRight, 12)]
+                                        .spacing(4)
+                                        .align_y(iced::alignment::Vertical::Center),
+                                )
+                                .on_press_maybe(current.then(|| {
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::OpenAssistantPassage(Box::new(
+                                            source.clone(),
+                                        )),
+                                    )
+                                }))
+                                .style(move |_, status| {
+                                    components::button_style(
+                                        theme,
+                                        ButtonKind::Quiet,
+                                        interaction(status, false),
+                                    )
+                                }),
                             );
                             if proposal_here.is_some() {
-                                history = history.push(components::muted_label("Before"));
+                                turn_content = turn_content.push(components::muted_label("Before"));
                             }
-                            history = history.push(text(&source.text).size(12));
+                            turn_content = turn_content.push(text(&source.text).size(12));
                             if thread.edit_proposal.is_none()
                                 && thread.pending.is_none()
                                 && workspace
@@ -6369,7 +6909,7 @@ fn assistant_thread_surface<'a>(
                                     )
                                     .is_some()
                             {
-                                history = history.push(
+                                turn_content = turn_content.push(
                                     button(text("Propose edit").size(12))
                                         .on_press(ProjectSurfaceMessage::Project(
                                             ProjectMessage::ProposeCheckEdit {
@@ -6399,7 +6939,7 @@ fn assistant_thread_surface<'a>(
                                         .pane(crate::EditorPane::Primary)
                                         .active_document()
                                         == Some(target_id.as_str());
-                                history = history
+                                turn_content = turn_content
                                     .push(components::muted_label("Proposed"))
                                     .push(text(&proposal.replacement).size(12))
                                     .push(
@@ -6422,17 +6962,19 @@ fn assistant_thread_surface<'a>(
                                         .spacing(4),
                                     );
                                 if let Some(warning) = &proposal.usage_warning {
-                                    history = history.push(components::muted_label(warning));
+                                    turn_content =
+                                        turn_content.push(components::muted_label(warning));
                                 }
                                 if let (Some(cost), Some(total)) = (
                                     proposal.estimated_cost_micros,
                                     proposal.estimated_period_total_micros,
                                 ) {
-                                    history = history.push(components::muted_label(format!(
-                                        "Est. ${:.4} · period ${:.2}",
-                                        cost as f64 / 1_000_000.0,
-                                        total as f64 / 1_000_000.0
-                                    )));
+                                    turn_content =
+                                        turn_content.push(components::muted_label(format!(
+                                            "Est. ${:.4} · period ${:.2}",
+                                            cost as f64 / 1_000_000.0,
+                                            total as f64 / 1_000_000.0
+                                        )));
                                 }
                             }
                         }
@@ -6483,21 +7025,21 @@ fn assistant_thread_surface<'a>(
                                         }),
                                 );
                             }
-                            history = history.push(actions);
+                            turn_content = turn_content.push(actions);
                         } else if let Some(decision) = selected {
                             let label = match decision {
                                 parchmint_domain::ContinuityDecision::Intentional => "Intentional",
                                 parchmint_domain::ContinuityDecision::Dismissed => "Dismissed",
                                 parchmint_domain::ContinuityDecision::Resolved => "Resolved",
                             };
-                            history = history
+                            turn_content = turn_content
                                 .push(components::muted_label(format!("{label} · Needs recheck")));
                         }
                     }
                 }
             }
             if turn.result.context_truncated {
-                history = history.push(components::muted_label("Context incomplete"));
+                turn_content = turn_content.push(components::muted_label("Context incomplete"));
             }
             if let Some(warning) = &turn.result.usage_warning
                 && !thread.edit_proposal.as_ref().is_some_and(|proposal| {
@@ -6505,23 +7047,35 @@ fn assistant_thread_surface<'a>(
                         && proposal.usage_warning.as_ref() == Some(warning)
                 })
             {
-                history = history.push(components::muted_label(warning));
+                turn_content = turn_content.push(components::muted_label(warning));
             }
             if !turn.result.context_warnings.is_empty() {
-                history = history.push(components::muted_label("Unavailable sources"));
+                turn_content = turn_content.push(components::muted_label("Unavailable sources"));
             }
             if !turn.result.context.is_empty() || !turn.result.context_warnings.is_empty() {
                 let expanded = thread.expanded_context.contains(&index);
-                history = history.push(
+                turn_content = turn_content.push(
                     button(
-                        text(if expanded {
-                            "Hide context".to_owned()
-                        } else if turn.result.context.is_empty() {
-                            "Source issues".to_owned()
-                        } else {
-                            format!("Context ({})", turn.result.context.len())
-                        })
-                        .size(12),
+                        row![
+                            text(if expanded {
+                                "Hide context".to_owned()
+                            } else if turn.result.context.is_empty() {
+                                "Source issues".to_owned()
+                            } else {
+                                format!("Context ({})", turn.result.context.len())
+                            })
+                            .size(12),
+                            icon_sized(
+                                if expanded {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                12
+                            ),
+                        ]
+                        .spacing(4)
+                        .align_y(iced::alignment::Vertical::Center),
                     )
                     .on_press(ProjectSurfaceMessage::Project(
                         ProjectMessage::ToggleAssistantContext { tab, turn: index },
@@ -6536,7 +7090,7 @@ fn assistant_thread_surface<'a>(
                 );
                 if expanded {
                     for warning in &turn.result.context_warnings {
-                        history = history.push(components::muted_label(warning));
+                        turn_content = turn_content.push(components::muted_label(warning));
                     }
                     for source in &turn.result.context {
                         let section = match source.section {
@@ -6557,7 +7111,7 @@ fn assistant_thread_surface<'a>(
                                 .map_or_else(String::new, |original| {
                                     format!(" · extracted original, segment {}", original.segment)
                                 });
-                        history = history
+                        turn_content = turn_content
                             .push(components::muted_label(format!(
                                 "[{}] {} · {}{}{}",
                                 source.source_id, section, source.title, provenance, changed
@@ -6567,7 +7121,7 @@ fn assistant_thread_surface<'a>(
                 }
             }
             if !turn.result.response.unverified_project_citations.is_empty() {
-                history = history.push(components::muted_label("Unverified citations"));
+                turn_content = turn_content.push(components::muted_label("Unverified citations"));
             }
             for citation in &turn.result.response.project_citations {
                 if let Some(source) = turn
@@ -6583,23 +7137,27 @@ fn assistant_thread_surface<'a>(
                         format!("[{}] {} · changed", source.source_id, source.title)
                     };
                     let source = source.clone();
-                    history = history.push(
-                        button(text(label).size(12))
-                            .on_press_maybe(current.then_some(ProjectSurfaceMessage::Project(
-                                ProjectMessage::OpenAssistantPassage(Box::new(source)),
-                            )))
-                            .style(move |_, status| {
-                                components::button_style(
-                                    theme,
-                                    ButtonKind::Quiet,
-                                    interaction(status, false),
-                                )
-                            }),
+                    turn_content = turn_content.push(
+                        button(
+                            row![text(label).size(12), icon_sized(Icon::ChevronRight, 12)]
+                                .spacing(4)
+                                .align_y(iced::alignment::Vertical::Center),
+                        )
+                        .on_press_maybe(current.then_some(ProjectSurfaceMessage::Project(
+                            ProjectMessage::OpenAssistantPassage(Box::new(source)),
+                        )))
+                        .style(move |_, status| {
+                            components::button_style(
+                                theme,
+                                ButtonKind::Quiet,
+                                interaction(status, false),
+                            )
+                        }),
                     );
                 }
             }
             for citation in &turn.result.response.web_citations {
-                history = history.push(
+                turn_content = turn_content.push(
                     button(text(&citation.title).size(12))
                         .on_press_maybe(citation.url.starts_with("https://").then(|| {
                             ProjectSurfaceMessage::OpenAssistantSource(citation.url.clone())
@@ -6613,8 +7171,10 @@ fn assistant_thread_surface<'a>(
                         }),
                 );
             }
-            if tab == AssistantDockTab::Research && !turn.result.response.web_citations.is_empty() {
-                history = history.push(
+            if turn.mode == AssistantDockTab::Research
+                && !turn.result.response.web_citations.is_empty()
+            {
+                turn_content = turn_content.push(
                     button(text("Save to Research…").size(12))
                         .on_press(ProjectSurfaceMessage::Project(
                             ProjectMessage::BeginResearchImport {
@@ -6631,6 +7191,16 @@ fn assistant_thread_surface<'a>(
                         }),
                 );
             }
+            if index > 0 {
+                history =
+                    history.push(container(Space::new().height(1)).width(Length::Fill).style(
+                        move |_| iced::widget::container::Style {
+                            background: Some(Background::Color(theme.palette().divider)),
+                            ..Default::default()
+                        },
+                    ));
+            }
+            history = history.push(container(turn_content).width(Length::Fill));
         }
         if matches!(tab, AssistantDockTab::Ask | AssistantDockTab::Research)
             && thread.pending.is_some()
@@ -6641,6 +7211,39 @@ fn assistant_thread_surface<'a>(
         }
         if let Some(error) = &thread.error {
             history = history.push(text(error).size(12).color(theme.palette().error));
+            if workspace.assistant_settings().saved_profile.authentication
+                == parchmint_preferences::AssistantAuthentication::ChatGptPlan
+                && error.contains(
+                    &parchmint_assistant_api::AssistantError::PlanUsageLimitReached.to_string(),
+                )
+            {
+                history = history.push(components::muted_label(
+                    "Requests are paused. Check usage, then enable another attempt.",
+                ));
+                history = history.push(
+                    row![
+                        button(text("Manage usage ↗").size(12))
+                            .on_press(ProjectSurfaceMessage::OpenAssistantSource(
+                                "https://chatgpt.com/settings/usage".into()
+                            ))
+                            .style(move |_, status| components::button_style(
+                                theme,
+                                ButtonKind::Quiet,
+                                interaction(status, false)
+                            )),
+                        button(text("Try again").size(12))
+                            .on_press_maybe((!workspace.assistant_settings().busy).then_some(
+                                ProjectSurfaceMessage::Project(ProjectMessage::RetryChatGptPlan)
+                            ))
+                            .style(move |_, status| components::button_style(
+                                theme,
+                                ButtonKind::Secondary,
+                                interaction(status, false)
+                            )),
+                    ]
+                    .spacing(8),
+                );
+            }
             if error == &parchmint_assistant_api::AssistantError::MissingCredential.to_string() {
                 history = history.push(
                     button(text("Open Settings").size(13))
@@ -6659,17 +7262,16 @@ fn assistant_thread_surface<'a>(
             history = history.push(components::muted_label("Proposed note"));
             history = history.push(text(proposal).size(13));
         }
-        for prompt in &thread.interrupted_prompts {
+        for (index, prompt) in thread.interrupted_prompts.iter().enumerate() {
             history = history.push(components::muted_label("Interrupted request"));
             history = history.push(text(prompt).size(13));
             if thread.draft.is_empty() && thread.pending.is_none() {
                 history = history.push(
                     button(text("Use request").size(12))
                         .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::SetAssistantDraft {
-                                tab,
+                            ProjectMessage::RestoreAssistantRequest {
                                 conversation_id: thread.id.clone(),
-                                value: prompt.clone(),
+                                index,
                             },
                         ))
                         .style(move |_, status| {
@@ -6686,7 +7288,7 @@ fn assistant_thread_surface<'a>(
     if !configured {
         return column![
             conversation_controls,
-            text("No AI API key has been set up.").size(13),
+            text("Connect an AI account or API key in Settings.").size(13),
             button(text("Open Settings").size(13))
                 .on_press(ProjectSurfaceMessage::OpenAssistantSettings)
                 .style(move |_, status| components::button_style(
@@ -6738,48 +7340,72 @@ fn assistant_thread_surface<'a>(
                 }),
         );
     }
+    let mut footer_controls = column![assistant_model_picker(workspace, theme)].spacing(2);
+    let profile = &workspace.assistant_settings().saved_profile;
+    if profile.authentication == parchmint_preferences::AssistantAuthentication::ChatGptPlan {
+        footer_controls = footer_controls.push(
+            row![
+                components::muted_label(format!(
+                    "ChatGPT plan · {}",
+                    profile
+                        .chatgpt_account_label
+                        .as_deref()
+                        .unwrap_or("Connected account")
+                ))
+                .width(Length::Fill),
+                button(text("Usage ↗").size(12))
+                    .on_press(ProjectSurfaceMessage::OpenAssistantSource(
+                        "https://chatgpt.com/settings/usage".into()
+                    ))
+                    .style(move |_, status| components::button_style(
+                        theme,
+                        ButtonKind::Quiet,
+                        interaction(status, false)
+                    ))
+            ]
+            .spacing(4),
+        );
+    } else if profile.provider != parchmint_preferences::AssistantProvider::OpenAi
+        || profile.model.trim() != "gpt-6.1-terra"
+    {
+        footer_controls = footer_controls.push(components::muted_label("No local spending limit"));
+    }
     if matches!(tab, AssistantDockTab::Ask | AssistantDockTab::Check) {
         let open = thread.is_some_and(|thread| thread.context_controls_open);
-        let customized = thread.is_some_and(|thread| {
-            !thread.pinned_context.is_empty()
-                || !thread.excluded_context.is_empty()
-                || thread.context_scope.is_some()
-                || thread.selection_only
-                || thread.explicit_notes.is_some()
+        let scope = if thread.is_some_and(|thread| thread.selection_only) {
+            "Selection".to_owned()
+        } else if let Some(id) = thread.and_then(|thread| thread.context_scope.as_deref()) {
+            workspace
+                .explorer()
+                .title(id)
+                .unwrap_or("Unavailable item")
+                .to_owned()
+        } else if thread.is_some_and(|thread| {
+            !thread.pinned_context.is_empty() || !thread.excluded_context.is_empty()
+        }) {
+            "Customized".to_owned()
+        } else {
+            "Automatic".to_owned()
+        };
+        let notes = match thread.and_then(|thread| thread.explicit_notes) {
+            Some(parchmint_ui_api::AssistantExplicitNotes::Document { .. }) => " · Current notes",
+            Some(parchmint_ui_api::AssistantExplicitNotes::Project { .. }) => " · Project notes",
+            None => "",
+        };
+        let trigger = button(
+            row![
+                text(format!("Context{notes} · {scope}")).size(12),
+                icon_sized(Icon::ChevronDown, 14),
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .on_press(())
+        .padding([5, 4])
+        .style(move |_, status| {
+            components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
         });
-        content = content.push(
-            button(
-                text(if open {
-                    "Hide project context"
-                } else if thread.is_some_and(|thread| {
-                    matches!(
-                        thread.explicit_notes,
-                        Some(parchmint_ui_api::AssistantExplicitNotes::Document { .. })
-                    )
-                }) {
-                    "Project context · Current notes"
-                } else if thread.is_some_and(|thread| {
-                    matches!(
-                        thread.explicit_notes,
-                        Some(parchmint_ui_api::AssistantExplicitNotes::Project { .. })
-                    )
-                }) {
-                    "Project context · Project notes"
-                } else if customized {
-                    "Project context · Customized"
-                } else {
-                    "Project context · Automatic"
-                })
-                .size(12),
-            )
-            .on_press(ProjectSurfaceMessage::Project(
-                ProjectMessage::ToggleAssistantContextControls(tab),
-            ))
-            .style(move |_, status| {
-                components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
-            }),
-        );
-        if open {
+        let context_panel: Element<'a, ProjectSurfaceMessage> = if open {
             use crate::project_workspace::AssistantNotesChoice;
             use parchmint_ui_api::AssistantExplicitNotes;
 
@@ -7037,9 +7663,22 @@ fn assistant_thread_surface<'a>(
                     );
                 }
             }
-            content = content.push(controls);
-        }
+            controls.into()
+        } else {
+            Space::new().height(0).into()
+        };
+        footer_controls = footer_controls.push(harness_target::target(
+            HarnessTarget::AssistantContext,
+            crate::action_menu::panel_with_toggle(
+                trigger.into(),
+                context_panel,
+                theme,
+                280.0,
+                assistant_context_panel_toggled,
+            ),
+        ));
     }
+    content = content.push(footer_controls);
     let draft = thread.map_or("", |thread| thread.draft.as_str());
     let busy = thread.is_some_and(|thread| thread.pending.is_some());
     let can_submit = !busy && (tab == AssistantDockTab::Check || !draft.trim().is_empty());
@@ -7352,7 +7991,7 @@ fn assistant_answer_text<'a>(
         spans.push(span(characters[cursor..].iter().collect::<String>()));
     }
     rich_text(spans)
-        .size(13)
+        .size(u32::from(UI_BODY.size))
         .on_link_click(ProjectSurfaceMessage::OpenAssistantSource)
         .into()
 }
@@ -7987,6 +8626,183 @@ mod tests {
     use super::*;
 
     #[test]
+    fn assistant_settings_show_provider_steps_only_when_a_key_is_needed() {
+        use parchmint_preferences::{AssistantAuthentication, AssistantProvider};
+
+        let mut workspace = ProjectWorkspace::from_fixture(ProjectFixture::Explorer);
+        let theme = ParchMintTheme::new(ResolvedAppearance::Light);
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(900.0, 700.0),
+            settings_content(&workspace, SettingsCategory::AiAssistant, theme, false),
+        );
+        assert!(simulator.find("Or use an API key").is_ok());
+        assert!(
+            simulator
+                .find("1. Create a project key with model read, model request, and Responses write access.")
+                .is_ok()
+        );
+        assert!(
+            simulator
+                .find("2. Enter a model and key below, then save.")
+                .is_ok()
+        );
+        simulator.click("Open OpenAI API keys").unwrap();
+        assert_eq!(
+            simulator.into_messages().collect::<Vec<_>>(),
+            [ProjectSurfaceMessage::OpenAssistantSource(
+                "https://platform.openai.com/api-keys".into()
+            )]
+        );
+
+        workspace
+            .assistant_settings_mut()
+            .saved_profile
+            .credential_reference = Some("os_saved".into());
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(900.0, 700.0),
+            settings_content(&workspace, SettingsCategory::AiAssistant, theme, false),
+        );
+        assert!(simulator.find("Open OpenAI API keys").is_err());
+        assert!(simulator.find("Or use an API key").is_err());
+        drop(simulator);
+        workspace.update(ProjectMessage::SetAssistantProvider(
+            AssistantProvider::Anthropic,
+        ));
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(900.0, 700.0),
+            settings_content(&workspace, SettingsCategory::AiAssistant, theme, false),
+        );
+        assert!(
+            simulator
+                .find("1. Create an API key in the Claude Console.")
+                .is_ok()
+        );
+        simulator.click("Open Claude API keys").unwrap();
+        assert_eq!(
+            simulator.into_messages().collect::<Vec<_>>(),
+            [ProjectSurfaceMessage::OpenAssistantSource(
+                "https://platform.claude.com/settings/keys".into()
+            )]
+        );
+
+        workspace.update(ProjectMessage::SetAssistantProvider(
+            AssistantProvider::OpenAiCompatible,
+        ));
+        workspace.update(ProjectMessage::SetAssistantAuthentication(
+            AssistantAuthentication::None,
+        ));
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(900.0, 700.0),
+            settings_content(&workspace, SettingsCategory::AiAssistant, theme, false),
+        );
+        assert!(
+            simulator
+                .find("2. Enter a model and key below, then save.")
+                .is_err()
+        );
+        assert!(simulator.find("Enter a new API key").is_err());
+    }
+
+    #[test]
+    fn notes_navigation_returns_to_the_last_assistant_mode() {
+        let mut workspace = ProjectWorkspace::from_fixture(ProjectFixture::Explorer);
+        workspace.update(ProjectMessage::SelectAssistantTab(
+            AssistantDockTab::Research,
+        ));
+        workspace.update(ProjectMessage::SelectAssistantTab(AssistantDockTab::Notes));
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(320.0, 600.0),
+            inspector(
+                &workspace,
+                ParchMintTheme::new(ResolvedAppearance::Light),
+                320,
+                [false; 3],
+                false,
+            ),
+        );
+        simulator
+            .click(HarnessTarget::AssistantNavigation.id())
+            .unwrap();
+        assert_eq!(
+            simulator.into_messages().collect::<Vec<_>>(),
+            [ProjectSurfaceMessage::Project(
+                ProjectMessage::SelectAssistantTab(AssistantDockTab::Research)
+            )]
+        );
+    }
+
+    #[test]
+    fn conversation_history_can_switch_between_assistant_workflows() {
+        let mut workspace = ProjectWorkspace::from_fixture(ProjectFixture::Explorer);
+        workspace.update(ProjectMessage::SelectAssistantTab(AssistantDockTab::Ask));
+        let ask_id = workspace
+            .assistant_thread(AssistantDockTab::Ask)
+            .unwrap()
+            .id
+            .clone();
+        workspace.update(ProjectMessage::SetAssistantDraft {
+            tab: AssistantDockTab::Ask,
+            conversation_id: ask_id.clone(),
+            value: "Keep the first conversation draft".into(),
+        });
+        workspace.update(ProjectMessage::NewAssistantConversation(
+            AssistantDockTab::Ask,
+        ));
+        workspace.update(ProjectMessage::SelectAssistantTab(AssistantDockTab::Check));
+        assert_ne!(
+            workspace
+                .assistant_thread(AssistantDockTab::Check)
+                .unwrap()
+                .id,
+            ask_id
+        );
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(320.0, 600.0),
+            assistant_conversation_controls(
+                &workspace,
+                AssistantDockTab::Check,
+                ParchMintTheme::new(ResolvedAppearance::Light),
+            ),
+        );
+        simulator
+            .click(HarnessTarget::AssistantConversationPicker.id())
+            .unwrap();
+        simulator.click("New conversation").unwrap();
+        let messages = simulator.into_messages().collect::<Vec<_>>();
+        assert!(messages.iter().any(|message| matches!(message,
+            ProjectSurfaceMessage::Project(ProjectMessage::SelectAssistantConversation { tab: AssistantDockTab::Check, id }) if *id == ask_id
+        )));
+        apply_project_messages(&mut workspace, messages);
+        assert_eq!(workspace.assistant_tab(), AssistantDockTab::Ask);
+        assert_eq!(
+            workspace
+                .assistant_thread(AssistantDockTab::Ask)
+                .unwrap()
+                .id,
+            ask_id
+        );
+        assert_eq!(
+            workspace
+                .assistant_thread(AssistantDockTab::Ask)
+                .unwrap()
+                .draft,
+            "Keep the first conversation draft"
+        );
+        assert_eq!(
+            workspace
+                .assistant_conversation_choices(AssistantDockTab::Ask)
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn unconfigured_assistant_stays_in_the_selected_tab_until_settings_is_requested() {
         let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
         for tab in [
@@ -8010,7 +8826,11 @@ mod tests {
                     false,
                 ),
             );
-            assert!(simulator.find("No AI API key has been set up.").is_ok());
+            assert!(
+                simulator
+                    .find("Connect an AI account or API key in Settings.")
+                    .is_ok()
+            );
             simulator.click("Open Settings").unwrap();
             assert_eq!(
                 simulator.into_messages().collect::<Vec<_>>(),
@@ -8030,7 +8850,11 @@ mod tests {
                 false,
             ),
         );
-        assert!(simulator.find("No AI API key has been set up.").is_err());
+        assert!(
+            simulator
+                .find("Connect an AI account or API key in Settings.")
+                .is_err()
+        );
     }
 
     #[test]
@@ -8073,6 +8897,7 @@ mod tests {
         let first_id = thread.id.clone();
         let old_mailbox = thread.progress.clone();
         thread.pending = Some(AssistantPending {
+            mode: crate::AssistantDockTab::Ask,
             id: 1,
             prompt: "A question".into(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -8131,6 +8956,7 @@ mod tests {
         workspace.update(ProjectMessage::SelectAssistantTab(tab));
         let thread = workspace.assistant_thread_mut(tab);
         thread.pending = Some(AssistantPending {
+            mode: crate::AssistantDockTab::Ask,
             id: 1,
             prompt: "Find a source".into(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -8165,6 +8991,7 @@ mod tests {
             .assistant_thread_mut(tab)
             .turns
             .push(crate::project_workspace::AssistantTurn {
+                mode: crate::AssistantDockTab::Ask,
                 question: "What is the rule?".into(),
                 result: parchmint_ui_api::AssistantWorkflowResult {
                     check_report: None,
@@ -8260,6 +9087,7 @@ mod tests {
             .assistant_thread_mut(tab)
             .turns
             .push(crate::project_workspace::AssistantTurn {
+                mode: crate::AssistantDockTab::Check,
                 question: "Check".into(),
                 result: parchmint_ui_api::AssistantWorkflowResult {
                     response: AssistantResponse {
@@ -9980,6 +10808,32 @@ mod tests {
             }
         }
         panic!("context-menu delete must dispatch a hierarchy deletion");
+    }
+
+    #[test]
+    fn explorer_root_click_toggles_disclosure_on_each_click() {
+        let mut workspace = ProjectWorkspace::from_fixture(ProjectFixture::Explorer);
+        let theme = ParchMintTheme::new(ResolvedAppearance::Light);
+        for expected in [false, true] {
+            let mut simulator = Simulator::<ProjectSurfaceMessage>::with_size(
+                Settings::default(),
+                Size::new(1_440.0, 900.0),
+                explorer_rail(&workspace, theme),
+            );
+            simulator.click("Manuscript").unwrap();
+            let messages = simulator.into_messages().collect::<Vec<_>>();
+            let id = messages
+                .iter()
+                .find_map(|message| match message {
+                    ProjectSurfaceMessage::Project(
+                        ProjectMessage::SelectAndToggleHierarchyExpanded(id),
+                    ) => Some(id.clone()),
+                    _ => None,
+                })
+                .expect("root click toggles and selects");
+            apply_project_messages(&mut workspace, messages);
+            assert_eq!(workspace.explorer().row(&id).unwrap().expanded, expected);
+        }
     }
 
     #[test]

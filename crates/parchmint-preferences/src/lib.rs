@@ -127,6 +127,16 @@ pub struct AssistantPreferences {
     pub credential_reference: Option<String>,
     /// Digest binding the entry to a provider and normalized endpoint.
     pub credential_binding: Option<String>,
+    /// Opaque protected ChatGPT OAuth registration; separate from the API key.
+    pub chatgpt_credential_reference: Option<String>,
+    /// Exact verified account/workspace registration identity, without tokens.
+    pub chatgpt_account_binding: Option<String>,
+    pub chatgpt_account_label: Option<String>,
+    /// Serialized verified registration metadata only, retained after sign-out.
+    /// This never contains OAuth access, refresh, or ID tokens.
+    pub chatgpt_registration: Option<String>,
+    /// Verified, nonsecret registrations; each has separate protected tokens.
+    pub chatgpt_accounts: Vec<ChatGptAccountRegistration>,
     /// Local estimate only; it is not the provider's credit balance.
     pub monthly_budget_cents: u64,
     pub warning_cents: u64,
@@ -145,10 +155,54 @@ impl Default for AssistantPreferences {
             compatible_streaming: false,
             credential_reference: None,
             credential_binding: None,
+            chatgpt_credential_reference: None,
+            chatgpt_account_binding: None,
+            chatgpt_account_label: None,
+            chatgpt_registration: None,
+            chatgpt_accounts: Vec::new(),
             monthly_budget_cents: 8_000,
             warning_cents: 6_000,
             reset_day: 1,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatGptAccountRegistration {
+    pub key: String,
+    pub label: String,
+    /// Verified Account metadata only; never OAuth tokens.
+    pub registration: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatGptAccountChoice {
+    pub key: String,
+    pub label: String,
+}
+
+impl AssistantPreferences {
+    pub fn chatgpt_account_choices(&self) -> Vec<ChatGptAccountChoice> {
+        let mut choices = self
+            .chatgpt_accounts
+            .iter()
+            .map(|account| ChatGptAccountChoice {
+                key: account.key.clone(),
+                label: account.label.clone(),
+            })
+            .collect::<Vec<_>>();
+        if let Some(key) = &self.chatgpt_account_binding
+            && !choices.iter().any(|account| &account.key == key)
+        {
+            choices.push(ChatGptAccountChoice {
+                key: key.clone(),
+                label: self
+                    .chatgpt_account_label
+                    .clone()
+                    .unwrap_or_else(|| "ChatGPT account".into()),
+            });
+        }
+        choices
     }
 }
 
@@ -164,6 +218,8 @@ pub enum AssistantProvider {
 pub enum AssistantAuthentication {
     #[default]
     ApiKey,
+    /// User-authorized ChatGPT plan usage; never billed to an API key.
+    ChatGptPlan,
     None,
 }
 

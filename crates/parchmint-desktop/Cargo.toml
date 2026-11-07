@@ -26,6 +26,7 @@ parchmint-assistant-api = { path = "../parchmint-assistant-api" }
 parchmint-assistant-budget = { path = "../parchmint-assistant-budget" }
 parchmint-assistant-core = { path = "../parchmint-assistant-core" }
 parchmint-assistant-http = { path = "../parchmint-assistant-http" }
+parchmint-chatgpt-auth = { path = "../parchmint-chatgpt-auth" }
 parchmint-application = { path = "../parchmint-application" }
 parchmint-domain = { path = "../parchmint-domain" }
 parchmint-diagnostics = { path = "../parchmint-diagnostics", optional = true }

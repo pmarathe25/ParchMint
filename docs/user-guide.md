@@ -177,16 +177,28 @@ and asks you to select its text again.
 
 ## Use the assistant
 
-Open the sidebar with the status-bar notes button and choose **Ask**, **Check**,
-**Research**, or **Notes**. In **Settings → AI assistant**, choose OpenAI,
-Anthropic, or an OpenAI-compatible endpoint, enter a model for that provider,
-and save your own API key. Each provider requires its own account and key;
+Open the sidebar with the status-bar notes button and choose **Assistant** or
+**Notes**. In **Settings → AI assistant**, choose OpenAI, Anthropic, or an
+OpenAI-compatible endpoint and save your own API key. Select a model in the
+assistant panel, or enter its ID in Settings if the provider cannot list models.
+For a restricted OpenAI key, allow List models Read, Model capabilities Request,
+and Responses API Write. Each provider requires its own account and key;
 OpenAI credits do not pay for other providers. Keys are
 kept in the operating system's credential store, or in memory for the current
 session if you choose that option. A compatible local endpoint can be used
 without a key. Different providers and models support different capabilities.
-Each assistant mode has its own conversations. Use the conversation selector to
-switch, **+** to start another, and **⋯** to rename or delete one. Drafts,
+Alternatively, **Continue with ChatGPT** connects an eligible ChatGPT plan.
+Plan usage and API credits are separate billing paths; connecting a plan does not
+spend an API key's credits. Settings lets you select a saved ChatGPT account,
+add another, or disconnect. The assistant shows when it is using a plan and links
+to ChatGPT usage settings. If a plan or app limit is reached, review usage there
+and choose **Try again** before sending a new request. ParchMint does not replay
+the interrupted request or switch billing paths automatically. Only one ParchMint
+process at a time can use ChatGPT sign-in; close the other instance if prompted.
+Use the mode selector for **Ask**, **Check**, or **Research**. You can change
+the kind of request within a conversation. Use the conversation selector to
+return to an earlier conversation, **+** to start another, and **⋯** to rename
+or delete it. Drafts,
 context restrictions, and pending requests stay with their conversation. A new
 conversation inherits the current context restrictions; its history starts empty.
 OpenAI Ask and Research and Anthropic Ask can show text while it is generated.
@@ -214,10 +226,12 @@ sending. To read notes, choose a document or project scope instead. Pins outside
 the limit have no effect, and a check cannot include an
 excluded target. While context is limited or an exclusion is set, earlier
 conversation turns are not sent to the provider, so they cannot reintroduce
-material outside that boundary. Context choices are retained locally
-for each mode and can be removed in the same control. Ask "Read my notes" for the
+material outside that boundary. Context choices are retained with the
+conversation and can be removed in the same control. Ask "Read my notes" for the
 current document, or "Read notes across the project" to include notes from other
-documents. Requests with ambiguous restrictions are retained for clarification.
+documents. From Notes, **Ask with open document notes** prepares a question with
+permission to read the open document's notes; it does not send the question for
+you. Requests with ambiguous restrictions are retained for clarification.
 For other questions, enter the question, open **Project context**, and select
 **Current** or **Project** under **Notes · this question**. The selection
 applies to one request and respects context limits and exclusions. Editing the
@@ -233,9 +247,12 @@ To create a note, select a passage and ask, for example, "Add a note here:
 check the tide". Note-derived answers are not sent as conversation history; ask
 to read notes again when a follow-up needs them. If the document
 changes before a requested note is created, the proposed note remains visible
-for review. Conversations, drafts, and proposed notes are stored locally in the
-application-data directory, separately from the project and its backups. Research
-import previews are retained there as well. An
+for review. Conversations, drafts, proposed notes, and Research import previews
+are stored in `.parchmint/assistant/conversations.json` inside the project. They
+may contain plain-text excerpts, so include this file when copying or backing up a
+project and protect it like the manuscript. Project History does not include it.
+Existing application-data conversations are migrated on first opening the project;
+the old copy is retained for recovery. An
 interrupted request is shown when you reopen the project and is not sent again
 automatically. Deleting a conversation removes its saved conversation, draft,
 and proposed notes. **Check** reviews the
@@ -265,7 +282,9 @@ changed in the meantime, ParchMint opens the current text without applying the
 old position.
 
 **Research** sends your query to a web-enabled provider without project
-excerpts. Review the answer and its sources before saving a summary, source links,
+excerpts or previous conversation turns. Research turns are not sent as history
+in later project questions; include the relevant text or save a source to Research
+when a later question needs it. Review the answer and its sources before saving a summary, source links,
 or one original source to a Research group. A paused Anthropic search can make up
 to two additional requests to finish; each request may incur provider charges.
 An original downloads an unchanged public HTTPS PDF or text source up to

@@ -48,7 +48,7 @@ presentation state and calls those adapters through their interfaces.
 | Appearance, global dictionary, recent projects | Application preference file; preferences serializes changes |
 | Assistant credentials | OS credential store or explicit session-only memory; preferences contain only opaque references |
 | Assistant usage estimates | Application-data journal, shared by project windows in the process |
-| Assistant conversations and drafts | Application-data store keyed by project ID and canonical path; excluded from project backups |
+| Assistant conversations and drafts | `.parchmint/assistant/conversations.json` in the project; excluded from History |
 | Saved original research sources | Manifest-declared opaque project resources; included byte-for-byte in project saves and History |
 
 The manifest includes document word-count summaries. See

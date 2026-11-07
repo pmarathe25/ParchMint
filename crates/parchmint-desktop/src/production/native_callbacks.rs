@@ -241,6 +241,51 @@ struct ProductionUiCallbacks {
 }
 
 impl NativeDesktopCallbacks for ProductionUiCallbacks {
+    fn connect_chatgpt_plan(
+        &self,
+        window: parchmint_platform_api::WindowCapability,
+        expected: parchmint_preferences::AssistantPreferences,
+        account_key: Option<String>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<parchmint_preferences::AssistantPreferences, String> {
+        super::assistant_config::connect_chatgpt_plan(
+            self.preferences.as_ref(),
+            &self.platform,
+            window,
+            expected,
+            account_key,
+            cancelled,
+        )
+    }
+
+    fn retry_chatgpt_plan(
+        &self,
+        expected: parchmint_preferences::AssistantPreferences,
+    ) -> Result<parchmint_preferences::AssistantPreferences, String> {
+        super::assistant_config::retry_chatgpt_plan(self.preferences.as_ref(), expected)
+    }
+
+    fn begin_chatgpt_disconnect(
+        &self,
+        expected: parchmint_preferences::AssistantPreferences,
+    ) -> Result<(), String> {
+        // This immediate local try-lock must precede UI cancellation and the
+        // in-memory gate, so a nonowner instance changes nothing on failure.
+        super::assistant_config::require_chatgpt_process(&self.platform)?;
+        super::assistant_config::begin_chatgpt_disconnect(&expected)
+    }
+
+    fn disconnect_chatgpt_plan(
+        &self,
+        expected: parchmint_preferences::AssistantPreferences,
+    ) -> Result<parchmint_preferences::AssistantPreferences, String> {
+        super::assistant_config::disconnect_chatgpt_plan(
+            self.preferences.as_ref(),
+            &self.platform,
+            expected,
+        )
+    }
+
     fn assistant_preferences(&self) -> parchmint_preferences::AssistantPreferences {
         let mut profile = block_on(self.preferences.load())
             .map_or_else(|_| Default::default(), |snapshot| snapshot.values.assistant);
@@ -273,6 +318,58 @@ impl NativeDesktopCallbacks for ProductionUiCallbacks {
             session_only,
             remove_key,
         )
+    }
+
+    fn assistant_models(
+        &self,
+        profile: parchmint_preferences::AssistantPreferences,
+    ) -> Result<Vec<String>, String> {
+        let provider = super::assistant_config::provider(&profile)?;
+        let access = super::assistant_config::plan_access_ticket(&profile)
+            .map_err(|error| error.to_string())?;
+        let credential = super::assistant_config::read_credential(
+            &self.platform,
+            &profile,
+            &provider.credential_binding(),
+        )?;
+        if profile.authentication != parchmint_preferences::AssistantAuthentication::None
+            && credential.is_none()
+        {
+            return Err(if profile.authentication
+                == parchmint_preferences::AssistantAuthentication::ChatGptPlan
+            {
+                "Continue with ChatGPT to connect your plan in Settings"
+            } else {
+                "Set up an API key in Settings"
+            }
+            .into());
+        }
+        let secret = parchmint_assistant_api::SecretString::new(
+            credential.as_ref().map_or("", |value| value.expose()),
+        );
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        super::assistant_config::validate_plan_access(access.as_ref())
+            .map_err(|error| error.to_string())?;
+        let mut models = provider
+            .list_models(&secret, &cancelled)
+            .map_err(|_| {
+                "Could not load models. Check provider access or enter a model in Settings."
+                    .to_owned()
+            })?
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>();
+        models.sort_unstable();
+        models.dedup();
+        Ok(models)
+    }
+
+    fn choose_assistant_model(
+        &self,
+        expected: parchmint_preferences::AssistantPreferences,
+        model: String,
+    ) -> Result<parchmint_preferences::AssistantPreferences, String> {
+        super::assistant_config::choose_model(self.preferences.as_ref(), expected, model)
     }
 
     fn preference_changes(&self) -> Option<parchmint_editor_api::EventStream<PreferenceChange>> {

@@ -808,6 +808,8 @@ pub enum AssistantError {
     Unauthorized,
     Forbidden,
     RateLimited,
+    PlanUsageLimitReached,
+    ChatGptInUse,
     ServiceUnavailable(u16),
     Transport,
     ResponseTooLarge,
@@ -830,7 +832,7 @@ impl fmt::Display for AssistantError {
             );
         }
         let description = match self {
-            Self::MissingCredential => "No API key has been configured",
+            Self::MissingCredential => "No provider credential has been configured",
             Self::InvalidConfiguration => "The provider configuration is invalid",
             Self::InvalidRequest => "The assistant request is invalid or exceeds its limits",
             Self::ContextUnavailable => {
@@ -852,9 +854,13 @@ impl fmt::Display for AssistantError {
                 "Notes cannot be read in selection-only mode. Choose a document or project scope to read notes"
             }
             Self::UnsupportedCapability => "The provider does not support this operation",
-            Self::Unauthorized => "The provider rejected the API key",
+            Self::Unauthorized => "The provider rejected the credential or sign-in",
             Self::Forbidden => "The provider denied this request",
             Self::RateLimited => "The provider rate limit was reached",
+            Self::PlanUsageLimitReached => "ChatGPT plan or app usage limit reached",
+            Self::ChatGptInUse => {
+                "ChatGPT is active in another ParchMint instance. Close it and try again"
+            }
             Self::ServiceUnavailable(_) => "The provider could not complete the request",
             Self::Transport => "The provider could not be reached",
             Self::ResponseTooLarge => "The provider response exceeded its limit",

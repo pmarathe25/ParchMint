@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "e": "AQAB",
+      "alg": "RS256",
+      "n": "vGt2J-9rDnfPRewfpOzMkVdwzrxtotvJb0mUNPtbPAF1GBhl2bW5CLYrRksmtziYEYv8PzA29PjE8kLraDXUrzhyX_KbqgQwKFfudosUvnWrpb6wiBAiMk7661fIlTJjgDPWnfQDbfv8XEFi1tUEt_k1fKmiuLeqQhA2T37V8sGXWQUZRK99j7nouGJXDcNQtiPCs5OEpVCDacTUcOneKPwrQZwtNMmVh8jZ0ty2ZDZ2HrYtBxdezm1t_8lftCLsam3Dl2Ei5-xGeMXQPeHpO-WV2b9hRsrtZUhiYF7zVXHN3P88Gujq46IZvgMIHljhLiHFDdr_6Mg49e4lUFh-8Q",
+      "use": "sig",
+      "kty": "RSA",
+      "kid": "parchmint-test-only"
+    }
+  ]
+}

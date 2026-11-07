@@ -95,8 +95,8 @@ pub const TOKENS: &[DesignToken] = &[
     DesignToken {
         name: "color.icon.pencil",
         token_type: "color",
-        light: "#6F5741",
-        dark: "#B19A83",
+        light: "#626D65",
+        dark: "#94A097",
     },
     DesignToken {
         name: "color.text.muted",

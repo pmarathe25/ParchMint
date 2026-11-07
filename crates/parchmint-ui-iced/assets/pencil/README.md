@@ -10,6 +10,6 @@ They omit tracing grain so their shapes remain distinct at 20 px. Rebuild these
 variants with `python3 scripts/formatting-icons.py` after normalizing the pack.
 All symbols contain paths rather than live font glyphs or embedded bitmaps.
 
-`src/icons.rs` provides the common dimensions and muted brown light/dark tints.
+`src/icons.rs` provides the common dimensions and muted neutral light/dark tints.
 The ParchMint brand artwork is separate. New tab deliberately uses the familiar
 plus control instead of the supplied new-tab artwork.

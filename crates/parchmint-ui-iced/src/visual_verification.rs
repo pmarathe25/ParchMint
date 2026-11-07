@@ -1523,7 +1523,11 @@ mod tests {
             Size::new(spec.width as f32, spec.height as f32),
             production_element(VisualTarget::EditorAssistant, VisualAppearance::Dark),
         );
-        assert!(simulator.find("No AI API key has been set up.").is_ok());
+        assert!(
+            simulator
+                .find("Connect an AI account or API key in Settings.")
+                .is_ok()
+        );
         assert!(simulator.find("Open Settings").is_ok());
     }
 

@@ -35,6 +35,7 @@ pub(super) struct ProductionAssistant {
 
 fn pricing(profile: &parchmint_preferences::AssistantPreferences) -> Option<Pricing> {
     (profile.provider == parchmint_preferences::AssistantProvider::OpenAi
+        && profile.authentication == AssistantAuthentication::ApiKey
         && profile.model.trim() == "gpt-6.1-terra")
         .then_some(Pricing {
             input_micros_per_million: 1_000_000,
@@ -603,16 +604,34 @@ impl AssistantWorkflowPort for ProductionAssistant {
     }
 }
 
+fn isolate_research_request(request: &mut AssistantWorkflowRequest) {
+    if request.mode == AssistantMode::Research {
+        // Shared conversations retain these choices for later project
+        // questions. A web request must never inherit their content.
+        request.target = None;
+        request.selected_text = None;
+        request.context_scope = None;
+        request.pinned_context.clear();
+        request.excluded_context.clear();
+        request.history.clear();
+        request.live_documents.clear();
+        request.include_notes = false;
+        request.explicit_notes = None;
+        request.create_note = false;
+    }
+}
+
 impl ProductionAssistant {
     fn run_inner(
         &self,
-        request: AssistantWorkflowRequest,
+        mut request: AssistantWorkflowRequest,
         cancelled: &AtomicBool,
         progress: Option<&mut dyn FnMut(&str)>,
     ) -> Result<AssistantWorkflowResult, AssistantError> {
         if cancelled.load(Ordering::Acquire) {
             return Err(AssistantError::Cancelled);
         }
+        isolate_research_request(&mut request);
         if request.edit_proposal.is_some()
             && (request.mode != AssistantMode::Ask
                 || request.include_notes
@@ -669,14 +688,11 @@ impl ProductionAssistant {
         let provider = assistant_config::provider(&profile)
             .map_err(|_| AssistantError::InvalidConfiguration)?;
         let binding = provider.credential_binding();
-        let history_binding = format!(
-            "{}:{}",
-            binding,
-            profile.credential_reference.as_deref().unwrap_or("no-auth")
-        );
-        let credential = assistant_config::read_credential(&self.platform, &profile, &binding)
-            .map_err(|_| AssistantError::InvalidConfiguration)?;
-        if profile.authentication == AssistantAuthentication::ApiKey && credential.is_none() {
+        let history_binding = assistant_config::history_binding(&profile, &binding)?;
+        let plan_access = assistant_config::plan_access_ticket(&profile)?;
+        assistant_config::check_plan_pause(&profile)?;
+        let credential = assistant_config::workflow_credential(&self.platform, &profile, &binding)?;
+        if profile.authentication != AssistantAuthentication::None && credential.is_none() {
             return Err(AssistantError::MissingCredential);
         }
         let mut target_ids = Vec::new();
@@ -1072,6 +1088,8 @@ impl ProductionAssistant {
             reservation = Some(id);
             period_key = Some(key);
         }
+        assistant_config::check_plan_pause(&profile)?;
+        assistant_config::validate_plan_access(plan_access.as_ref())?;
         let dispatched = match progress {
             Some(progress) => {
                 provider.dispatch_with_progress(prepared, &secret, cancelled, progress)
@@ -1081,6 +1099,7 @@ impl ProductionAssistant {
         let mut response = match dispatched {
             Ok(response) => response,
             Err(parchmint_assistant_http::DispatchFailure::NotSubmitted(error)) => {
+                assistant_config::pause_plan_after_error(&profile, &error);
                 if let (Some(journal), Some(id)) = (self.budget.as_ref(), reservation.as_deref())
                     && journal.settle(id, 0).is_err()
                 {
@@ -1089,6 +1108,7 @@ impl ProductionAssistant {
                 return Err(error);
             }
             Err(parchmint_assistant_http::DispatchFailure::Submitted(error)) => {
+                assistant_config::pause_plan_after_error(&profile, &error);
                 return Err(if reservation.is_some() {
                     AssistantError::ReservationHeld(Box::new(error))
                 } else {
@@ -1099,7 +1119,9 @@ impl ProductionAssistant {
         let mut estimated_cost_micros = None;
         let mut estimated_period_total_micros = None;
         let mut reservation_held = false;
-        let mut usage_warning = if rates.is_none() {
+        let mut usage_warning = if profile.authentication == AssistantAuthentication::ChatGptPlan {
+            Some("Using ChatGPT plan. Manage usage in ChatGPT settings; API spending limits do not apply.".to_owned())
+        } else if rates.is_none() {
             Some("No cost estimate or local spending limit.".to_owned())
         } else {
             None
@@ -1221,6 +1243,56 @@ impl ProductionAssistant {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn research_ignores_retained_project_context_and_prior_conversation() {
+        let node = parchmint_domain::NodeId::from_bytes([4; 16]);
+        let mut request = parchmint_ui_api::AssistantWorkflowRequest {
+            mode: parchmint_assistant_api::AssistantMode::Research,
+            prompt: "Find public lighthouse records".into(),
+            target: Some(node),
+            context_scope: Some(node),
+            selected_text: Some(parchmint_ui_api::AssistantSelectedText {
+                document: parchmint_domain::DocumentId::from_bytes([5; 16]),
+                revision: parchmint_editor_api::EditorRevision::from(1),
+                text: "private selection".into(),
+            }),
+            pinned_context: vec![node],
+            excluded_context: vec![node],
+            history: vec![parchmint_ui_api::AssistantHistoryTurn {
+                question: "private question".into(),
+                answer: "private answer".into(),
+                provider_binding: "same-account".into(),
+                notes_derived: true,
+            }],
+            include_notes: true,
+            explicit_notes: None,
+            create_note: true,
+            live_documents: Vec::new(),
+            edit_proposal: None,
+        };
+        super::isolate_research_request(&mut request);
+        assert_eq!(request.prompt, "Find public lighthouse records");
+        assert!(
+            request.target.is_none()
+                && request.context_scope.is_none()
+                && request.selected_text.is_none()
+        );
+        assert!(
+            request.pinned_context.is_empty()
+                && request.excluded_context.is_empty()
+                && request.history.is_empty()
+        );
+        assert!(!request.include_notes && !request.create_note && request.explicit_notes.is_none());
+    }
+
+    #[test]
+    fn chatgpt_plan_does_not_use_api_price_or_budget_estimates() {
+        let mut profile = parchmint_preferences::AssistantPreferences::default();
+        assert!(super::pricing(&profile).is_some());
+        profile.authentication = parchmint_preferences::AssistantAuthentication::ChatGptPlan;
+        assert!(super::pricing(&profile).is_none());
+    }
+
     use super::*;
     use parchmint_application::{DocumentSnapshot, DocumentVisibility};
     use parchmint_domain::{ProjectId, ProjectSection};

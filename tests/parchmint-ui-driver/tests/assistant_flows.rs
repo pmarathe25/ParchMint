@@ -5,12 +5,121 @@ use parchmint_desktop::{
 };
 use parchmint_ui_driver::{IsolatedRun, create_document, create_project};
 
+fn select_assistant_mode(harness: &DesktopInteractionHarness, window: HarnessWindow, mode: &str) {
+    use parchmint_desktop::HarnessKey;
+    if !harness.contains_text(window, "Assistant").unwrap() {
+        harness
+            .click_target(window, HarnessTarget::ToggleInspector)
+            .unwrap();
+    }
+    harness
+        .click_target(window, HarnessTarget::AssistantNavigation)
+        .unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantMode)
+        .unwrap();
+    let steps = match mode {
+        "Ask" => 1,
+        "Check" => 2,
+        "Research" => 3,
+        _ => unreachable!(),
+    };
+    for _ in 0..steps {
+        harness.press_key(window, HarnessKey::ArrowDown).unwrap();
+    }
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+}
+
 fn local_assistant() -> (
     String,
     std::sync::mpsc::Receiver<String>,
     std::thread::JoinHandle<()>,
 ) {
     local_assistant_with_check(false)
+}
+
+#[test]
+fn model_picker_lists_and_saves_a_provider_model() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut request = [0; 4096];
+        let count = stream.read(&mut request).unwrap();
+        assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /v1/models "));
+        let body = r#"{"data":[{"id":"local-creative"},{"id":"local-fast"}]}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let run = IsolatedRun::new("assistant-model-picker").unwrap();
+    let project = run.root().join("novel.parchmint");
+    let harness = create_project(&run, &project, "Models");
+    let window = HarnessWindow::Project;
+    select_assistant_mode(&harness, window, "Ask");
+    harness.click_text(window, "Open Settings").unwrap();
+    harness.click_text(window, "OpenAI-compatible").unwrap();
+    harness
+        .type_into(window, "https://example.com/v1", &endpoint)
+        .unwrap();
+    harness
+        .click_text(window, "Local endpoint does not require an API key")
+        .unwrap();
+    harness.click_text(window, "Save").unwrap();
+    harness
+        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
+        .unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantModelPicker)
+        .unwrap();
+    for _ in 0..100 {
+        if harness.text_is_visible(window, "local-creative").unwrap() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    harness
+        .press_key(window, parchmint_desktop::HarnessKey::Tab)
+        .unwrap();
+    assert!(harness.text_is_visible(window, "local-fast").unwrap());
+    if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
+        harness
+            .snapshot(
+                window,
+                std::path::PathBuf::from(root).join("assistant-model-picker"),
+            )
+            .unwrap();
+    }
+    harness.click_text(window, "local-creative").unwrap();
+    for _ in 0..100 {
+        if harness.contains_text(window, "local-creative").unwrap() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(harness.contains_text(window, "local-creative").unwrap());
+    harness.click_text(window, "local-fast").unwrap();
+    for _ in 0..100 {
+        if harness.contains_text(window, "local-fast").unwrap() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(harness.contains_text(window, "local-fast").unwrap());
+    harness.close(window).unwrap();
+    harness.shutdown().unwrap();
+    server.join().unwrap();
+    let reopened =
+        DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
+    select_assistant_mode(&reopened, window, "Ask");
+    assert!(reopened.contains_text(window, "local-fast").unwrap());
+    reopened.close(window).unwrap();
+    reopened.shutdown().unwrap();
 }
 
 fn local_assistant_with_check(
@@ -136,13 +245,8 @@ fn multiline_composer_preserves_lines_and_submits_with_shortcut() {
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Multiline assistant");
     let window = HarnessWindow::Project;
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant();
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -229,13 +333,8 @@ fn colon_note_request_sends_the_requested_current_document_note() {
     harness.click_text(window, "Add note").unwrap();
     harness.type_focused(window, "Private harbor note").unwrap();
     harness.press_key(window, HarnessKey::Enter).unwrap();
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant();
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -312,13 +411,8 @@ fn explicitly_selected_notes_are_sent_once_for_a_natural_question() {
     harness.click_text(window, "Add note").unwrap();
     harness.type_focused(window, "Private harbor note").unwrap();
     harness.press_key(window, HarnessKey::Enter).unwrap();
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant_with_check_requests(false, 2);
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -339,9 +433,29 @@ fn explicitly_selected_notes_are_sent_once_for_a_natural_question() {
         )
         .unwrap();
     harness
-        .click_text(window, "Project context · Automatic")
+        .click_target(window, HarnessTarget::AssistantContext)
+        .unwrap();
+    harness.click_text(window, "Project").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantContext)
+        .unwrap();
+    assert!(
+        harness
+            .contains_text(window, "Context · Project notes · Automatic")
+            .unwrap()
+    );
+    harness
+        .click_target(window, HarnessTarget::AssistantContext)
         .unwrap();
     harness.click_text(window, "Current").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantContext)
+        .unwrap();
+    assert!(
+        harness
+            .contains_text(window, "Context · Current notes · Automatic")
+            .unwrap()
+    );
     if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
         harness
             .snapshot(
@@ -362,10 +476,12 @@ fn explicitly_selected_notes_are_sent_once_for_a_natural_question() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    harness.click_text(window, "Hide project context").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantContext)
+        .unwrap();
     assert!(
         harness
-            .contains_text(window, "Project context · Automatic")
+            .contains_text(window, "Context · Automatic")
             .unwrap()
     );
     harness
@@ -444,12 +560,7 @@ fn streamed_answer_is_visible_only_in_its_conversation_and_saved_after_completio
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Streaming conversations");
     let window = HarnessWindow::Project;
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
@@ -521,13 +632,7 @@ fn streamed_answer_is_visible_only_in_its_conversation_and_saved_after_completio
     );
     harness.close(window).unwrap();
     harness.shutdown().unwrap();
-    let history_dir = run.root().join("data").join("assistant-conversations");
-    let history_path = fs::read_dir(history_dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let history_path = project.join(".parchmint/assistant/conversations.json");
     let history: serde_json::Value =
         serde_json::from_slice(&fs::read(history_path).unwrap()).unwrap();
     let threads = history["state"]["threads"].as_array().unwrap();
@@ -540,12 +645,7 @@ fn streamed_answer_is_visible_only_in_its_conversation_and_saved_after_completio
     );
     let reopened =
         DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
-    if !reopened.contains_text(window, "Ask").unwrap() {
-        reopened
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    reopened.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&reopened, window, "Ask");
     assert!(
         reopened
             .contains_text(window, "No cost estimate or local spending limit.")
@@ -623,12 +723,7 @@ fn stopping_a_stream_closes_the_connection_without_saving_partial_text() {
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Stopped stream");
     let window = HarnessWindow::Project;
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -666,13 +761,7 @@ fn stopping_a_stream_closes_the_connection_without_saving_partial_text() {
     server.join().unwrap();
     harness.close(window).unwrap();
     harness.shutdown().unwrap();
-    let history_dir = run.root().join("data").join("assistant-conversations");
-    let history_path = fs::read_dir(history_dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let history_path = project.join(".parchmint/assistant/conversations.json");
     let history: serde_json::Value =
         serde_json::from_slice(&fs::read(history_path).unwrap()).unwrap();
     let threads = history["state"]["threads"].as_array().unwrap();
@@ -707,13 +796,8 @@ fn check_edit_proposal_applies_once_and_undoes_as_one_change() {
             "Ivo keeps the silver key.",
         )
         .unwrap();
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant_with_check_requests(true, 4);
-    harness.click_text(window, "Check").unwrap();
+    select_assistant_mode(&harness, window, "Check");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -869,13 +953,8 @@ fn check_displays_verified_findings_and_opens_their_evidence() {
             "Ivo keeps the silver key.",
         )
         .unwrap();
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant_with_check(true);
-    harness.click_text(window, "Check").unwrap();
+    select_assistant_mode(&harness, window, "Check");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -968,12 +1047,7 @@ fn check_displays_verified_findings_and_opens_their_evidence() {
     harness.shutdown().unwrap();
     let reopened =
         DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
-    if !reopened.contains_text(window, "Ask").unwrap() {
-        reopened
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    reopened.click_text(window, "Check").unwrap();
+    select_assistant_mode(&reopened, window, "Check");
     reopened
         .click_text(window, "› Objects · The key has two keepers.")
         .unwrap();
@@ -1021,15 +1095,10 @@ fn lore_is_authorable_and_missing_key_stays_in_the_assistant() {
         fs::read_to_string(path).is_ok_and(|body| body.contains(text))
     }));
 
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     assert!(
         harness
-            .contains_text(window, "No AI API key has been set up.")
+            .contains_text(window, "Connect an AI account or API key in Settings.")
             .unwrap()
     );
     assert!(harness.contains_text(window, "Open Settings").unwrap());
@@ -1037,10 +1106,10 @@ fn lore_is_authorable_and_missing_key_stays_in_the_assistant() {
     assert!(harness.contains_text(window, "No notes yet").unwrap());
     assert!(
         !harness
-            .contains_text(window, "No AI API key has been set up.")
+            .contains_text(window, "Connect an AI account or API key in Settings.")
             .unwrap()
     );
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
         harness
             .snapshot(
@@ -1083,7 +1152,7 @@ fn lore_is_authorable_and_missing_key_stays_in_the_assistant() {
         .unwrap();
     assert!(
         harness
-            .contains_text(window, "No AI API key has been set up.")
+            .contains_text(window, "Connect an AI account or API key in Settings.")
             .unwrap()
     );
     if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
@@ -1112,12 +1181,7 @@ fn assistant_draft_survives_project_close_and_reopen() {
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Assistant drafts");
     let window = HarnessWindow::Project;
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -1138,7 +1202,7 @@ fn assistant_draft_survives_project_close_and_reopen() {
         )
         .unwrap();
     harness
-        .click_text(window, "Project context · Automatic")
+        .click_target(window, HarnessTarget::AssistantContext)
         .unwrap();
     harness
         .click_target(window, HarnessTarget::AssistantScope)
@@ -1154,7 +1218,7 @@ fn assistant_draft_survives_project_close_and_reopen() {
     harness
         .click_target_offset(window, HarnessTarget::AssistantScope, (0.5, -0.5))
         .unwrap();
-    assert!(harness.contains_text(window, "History excluded").unwrap());
+    assert!(harness.text_is_visible(window, "History excluded").unwrap());
     if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
         harness
             .snapshot(
@@ -1164,16 +1228,11 @@ fn assistant_draft_survives_project_close_and_reopen() {
             .unwrap();
     }
     harness.click_text(window, "Notes").unwrap();
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.close(window).unwrap();
     harness.shutdown().unwrap();
 
-    let history_path = fs::read_dir(run.root().join("data").join("assistant-conversations"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let history_path = project.join(".parchmint/assistant/conversations.json");
     let history: serde_json::Value =
         serde_json::from_slice(&fs::read(history_path).unwrap()).unwrap();
     let ask = history["state"]["threads"]
@@ -1187,16 +1246,15 @@ fn assistant_draft_survives_project_close_and_reopen() {
 
     let reopened =
         DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
-    if !reopened.contains_text(window, "Ask").unwrap() {
-        reopened
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    reopened.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&reopened, window, "Ask");
     reopened
-        .click_text(window, "Project context · Customized")
+        .click_target(window, HarnessTarget::AssistantContext)
         .unwrap();
-    assert!(reopened.contains_text(window, "History excluded").unwrap());
+    assert!(
+        reopened
+            .text_is_visible(window, "History excluded")
+            .unwrap()
+    );
     assert_eq!(
         reopened.assistant_draft(window).unwrap(),
         "Remember the lighthouse rule"
@@ -1211,12 +1269,7 @@ fn conversations_can_be_named_switched_and_reopened() {
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Conversation novel");
     let window = HarnessWindow::Project;
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -1290,12 +1343,7 @@ fn conversations_can_be_named_switched_and_reopened() {
     harness.shutdown().unwrap();
     let reopened =
         DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
-    if !reopened.contains_text(window, "Ask").unwrap() {
-        reopened
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    reopened.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&reopened, window, "Ask");
     assert_eq!(
         reopened.assistant_draft(window).unwrap(),
         "First private draft"
@@ -1314,7 +1362,7 @@ fn conversations_can_be_named_switched_and_reopened() {
     reopened.click_text(window, "Delete").unwrap();
     assert!(
         reopened
-            .contains_text(window, "Delete conversation?")
+            .text_is_visible(window, "Delete Timeline?")
             .unwrap()
     );
     reopened.click_text(window, "Delete").unwrap();
@@ -1333,13 +1381,8 @@ fn a_pending_answer_returns_to_its_own_conversation() {
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Concurrent conversations");
     let window = HarnessWindow::Project;
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant();
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -1405,13 +1448,8 @@ fn new_assistant_replies_remain_visible_in_a_long_conversation() {
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Long conversation");
     let window = HarnessWindow::Project;
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant_with_check_requests(false, 6);
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -1470,13 +1508,8 @@ fn selection_only_sends_the_live_editor_selection() {
         )
         .unwrap();
     harness.elapse_autosave_idle().unwrap();
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant();
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -1490,7 +1523,7 @@ fn selection_only_sends_the_live_editor_selection() {
         .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
         .unwrap();
     harness
-        .click_text(window, "Project context · Automatic")
+        .click_target(window, HarnessTarget::AssistantContext)
         .unwrap();
     harness
         .click_target(window, HarnessTarget::AssistantScope)
@@ -1560,13 +1593,8 @@ fn assistant_citation_opens_the_exact_authored_passage() {
         .scroll_target_by(window, HarnessTarget::EditorPrimary, 100_000.0)
         .unwrap();
     harness.elapse_autosave_idle().unwrap();
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     let (endpoint, receiver, server) = local_assistant();
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -1777,12 +1805,7 @@ fn rejected_original_download_keeps_the_preview_editable_and_durable() {
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Original research draft");
     let window = HarnessWindow::Project;
-    if !harness.contains_text(window, "Ask").unwrap() {
-        harness
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
-    harness.click_text(window, "Ask").unwrap();
+    select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
     harness
@@ -1798,7 +1821,7 @@ fn rejected_original_download_keeps_the_preview_editable_and_durable() {
     harness
         .click_target(window, HarnessTarget::ToggleExplorer)
         .unwrap();
-    harness.click_text(window, "Research").unwrap();
+    select_assistant_mode(&harness, window, "Research");
     harness.click_text(window, "Add a source link…").unwrap();
     harness
         .type_into(window, "Source title", "Archive original")
@@ -1830,17 +1853,12 @@ fn rejected_original_download_keeps_the_preview_editable_and_durable() {
 
     let reopened =
         DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
-    if !reopened.contains_text(window, "Ask").unwrap() {
-        reopened
-            .click_target(window, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     if reopened.contains_text(window, "Explorer").unwrap() {
         reopened
             .click_target(window, HarnessTarget::ToggleExplorer)
             .unwrap();
     }
-    reopened.click_text(window, "Research").unwrap();
+    select_assistant_mode(&reopened, window, "Research");
     assert!(reopened.contains_text(window, "Archive original").unwrap());
     assert!(
         reopened
@@ -1975,20 +1993,10 @@ fn declared_original_survives_project_open_ordinary_save_and_reopen() {
     reopened
         .click_text(HarnessWindow::Project, "Archive source")
         .unwrap();
-    if !reopened
-        .contains_text(HarnessWindow::Project, "Ask")
-        .unwrap()
-    {
-        reopened
-            .click_target(HarnessWindow::Project, HarnessTarget::ToggleInspector)
-            .unwrap();
-    }
     reopened
         .click_target(HarnessWindow::Project, HarnessTarget::ToggleExplorer)
         .unwrap();
-    reopened
-        .click_text(HarnessWindow::Project, "Research")
-        .unwrap();
+    select_assistant_mode(&reopened, HarnessWindow::Project, "Research");
     let exported = run.root().join("exported-source.pdf");
     reopened.set_next_path_selection(&exported);
     reopened
@@ -1999,7 +2007,7 @@ fn declared_original_survives_project_open_ordinary_save_and_reopen() {
     // Exercise the real project query and local provider boundary with a
     // loopback test server; no external service or credential is used.
     let (endpoint, receiver, server) = local_assistant();
-    reopened.click_text(HarnessWindow::Project, "Ask").unwrap();
+    select_assistant_mode(&reopened, HarnessWindow::Project, "Ask");
     reopened
         .click_text(HarnessWindow::Project, "Open Settings")
         .unwrap();

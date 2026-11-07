@@ -4570,24 +4570,45 @@ impl ProjectTaskCompletion {
 }
 
 /// The assistant and the existing annotation surface share one dock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AssistantDockTab {
+    #[default]
     Ask,
     Check,
     Research,
     Notes,
 }
 
+impl AssistantDockTab {
+    pub(crate) fn request_mode(self) -> parchmint_assistant_api::AssistantMode {
+        match self {
+            Self::Check => parchmint_assistant_api::AssistantMode::Check,
+            Self::Research => parchmint_assistant_api::AssistantMode::Research,
+            _ => parchmint_assistant_api::AssistantMode::Ask,
+        }
+    }
+    pub(crate) fn from_mode(mode: parchmint_assistant_api::AssistantMode) -> Self {
+        match mode {
+            parchmint_assistant_api::AssistantMode::Ask => Self::Ask,
+            parchmint_assistant_api::AssistantMode::Check => Self::Check,
+            parchmint_assistant_api::AssistantMode::Research => Self::Research,
+        }
+    }
+}
+
 pub(crate) const DEFAULT_CHECK_PROMPT: &str = "Check this material for continuity.";
 
 #[derive(Debug, Clone)]
 pub(crate) struct AssistantTurn {
+    pub(crate) mode: AssistantDockTab,
     pub(crate) question: String,
     pub(crate) result: parchmint_ui_api::AssistantWorkflowResult,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AssistantThread {
+    /// Mode of the next request, independent of conversation identity.
+    pub(crate) mode: AssistantDockTab,
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) auto_title: bool,
@@ -4609,6 +4630,7 @@ pub(crate) struct AssistantThread {
     pub(crate) note_proposal: Option<String>,
     pub(crate) edit_proposal: Option<AssistantEditProposal>,
     pub(crate) interrupted_prompts: Vec<String>,
+    pub(crate) interrupted_modes: Vec<AssistantDockTab>,
     pub(crate) confirming_clear: bool,
     pub(crate) expanded_context: BTreeSet<usize>,
     pub(crate) expanded_findings: BTreeSet<(usize, usize)>,
@@ -4666,6 +4688,33 @@ impl AssistantThread {
             title: "New conversation".to_owned(),
             auto_title: true,
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn remember_interrupted(&mut self, prompt: String, mode: AssistantDockTab) {
+        if !self.interrupted_prompts.iter().enumerate().any(|(i, old)| {
+            old == &prompt && self.interrupted_modes.get(i).copied().unwrap_or(self.mode) == mode
+        }) {
+            self.interrupted_prompts.push(prompt);
+            self.interrupted_modes.push(mode);
+        }
+    }
+
+    pub(crate) fn forget_interrupted(&mut self, prompt: &str, mode: AssistantDockTab) {
+        for index in (0..self.interrupted_prompts.len()).rev() {
+            if self.interrupted_prompts[index] == prompt
+                && self
+                    .interrupted_modes
+                    .get(index)
+                    .copied()
+                    .unwrap_or(self.mode)
+                    == mode
+            {
+                self.interrupted_prompts.remove(index);
+                if index < self.interrupted_modes.len() {
+                    self.interrupted_modes.remove(index);
+                }
+            }
         }
     }
 
@@ -4852,6 +4901,7 @@ pub(crate) struct AssistantNoteOrigin {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AssistantPending {
+    pub(crate) mode: AssistantDockTab,
     pub(crate) id: u64,
     pub(crate) prompt: String,
     pub(crate) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -4900,6 +4950,11 @@ impl std::fmt::Debug for AssistantSecretDraft {
 
 #[derive(Debug, Clone)]
 pub struct AssistantSettingsState {
+    pub(crate) plan_requests_blocked: bool,
+    pub(crate) pending_plan_account: Option<String>,
+    pub(crate) plan_welcome: bool,
+    pub(crate) plan_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) confirm_chatgpt: bool,
     pub(crate) profile: parchmint_preferences::AssistantPreferences,
     pub(crate) saved_profile: parchmint_preferences::AssistantPreferences,
     pub(crate) key: AssistantSecretDraft,
@@ -4912,12 +4967,22 @@ pub struct AssistantSettingsState {
     pub(crate) budget_draft: String,
     pub(crate) warning_draft: String,
     pub(crate) reset_draft: String,
+    pub(crate) models: Vec<String>,
+    pub(crate) models_profile: Option<parchmint_preferences::AssistantPreferences>,
+    pub(crate) models_loading: bool,
+    pub(crate) models_error: Option<String>,
+    pub(crate) model_filter: String,
 }
 
 impl Default for AssistantSettingsState {
     fn default() -> Self {
         let profile = parchmint_preferences::AssistantPreferences::default();
         Self {
+            plan_requests_blocked: false,
+            pending_plan_account: None,
+            plan_welcome: false,
+            plan_cancel: None,
+            confirm_chatgpt: false,
             saved_profile: profile.clone(),
             profile,
             key: Default::default(),
@@ -4930,6 +4995,11 @@ impl Default for AssistantSettingsState {
             budget_draft: "80.00".into(),
             warning_draft: "60.00".into(),
             reset_draft: "1".into(),
+            models: Vec::new(),
+            models_profile: None,
+            models_loading: false,
+            models_error: None,
+            model_filter: String::new(),
         }
     }
 }
@@ -4990,6 +5060,11 @@ pub enum ProjectMessage {
         tab: AssistantDockTab,
         conversation_id: String,
     },
+    RestoreAssistantRequest {
+        conversation_id: String,
+        index: usize,
+    },
+    AskWithDocumentNotes,
     SetAssistantDraft {
         tab: AssistantDockTab,
         conversation_id: String,
@@ -5033,6 +5108,7 @@ pub enum ProjectMessage {
         conversation_id: String,
     },
     ToggleAssistantContextControls(AssistantDockTab),
+    SetActiveAssistantContextControls(bool),
     SetAssistantContextScope {
         tab: AssistantDockTab,
         conversation_id: String,
@@ -5080,12 +5156,22 @@ pub enum ProjectMessage {
     ConfirmResearchImport,
     SetAssistantProvider(parchmint_preferences::AssistantProvider),
     SetAssistantModel(String),
+    SetAssistantModelPickerOpen(bool),
+    ChooseAssistantModel(String),
+    FilterAssistantModels(String),
     SetAssistantEndpoint(String),
     SetAssistantAuthentication(parchmint_preferences::AssistantAuthentication),
     SetAssistantFunctionTools(bool),
     SetAssistantStreaming(bool),
     SetAssistantKey(AssistantSecretDraft),
     SetAssistantSessionOnly(bool),
+    BeginChatGptAccountConnection(String),
+    RetryChatGptPlan,
+    DismissChatGptWelcome,
+    BeginChatGptPlanConnection,
+    CancelChatGptPlanConnection,
+    ConnectChatGptPlan,
+    DisconnectChatGptPlan,
     SaveAssistantSettings,
     RemoveAssistantKey,
     ToggleAssistantBudget,
@@ -5515,6 +5601,7 @@ pub enum ProjectEffect {
 #[derive(Debug, Clone)]
 pub struct ProjectWorkspace {
     assistant_tab: AssistantDockTab,
+    last_assistant_tab: AssistantDockTab,
     assistant_settings: AssistantSettingsState,
     assistant_threads: BTreeMap<AssistantDockTab, AssistantThread>,
     assistant_archived_threads: BTreeMap<String, (AssistantDockTab, AssistantThread)>,
@@ -5637,6 +5724,7 @@ impl ProjectWorkspace {
         let explorer = ExplorerState::fixture();
         Self {
             assistant_tab: AssistantDockTab::Notes,
+            last_assistant_tab: AssistantDockTab::Ask,
             assistant_settings: AssistantSettingsState::default(),
             assistant_threads: BTreeMap::new(),
             assistant_archived_threads: BTreeMap::new(),
@@ -5735,6 +5823,7 @@ impl ProjectWorkspace {
             .any(|node| node.kind == HierarchyNodeKind::Document);
         Self {
             assistant_tab: AssistantDockTab::Notes,
+            last_assistant_tab: AssistantDockTab::Ask,
             assistant_settings: AssistantSettingsState::default(),
             assistant_threads: BTreeMap::new(),
             assistant_archived_threads: BTreeMap::new(),
@@ -6606,6 +6695,33 @@ impl ProjectWorkspace {
         self.assistant_tab
     }
 
+    pub(crate) const fn last_assistant_tab(&self) -> AssistantDockTab {
+        self.last_assistant_tab
+    }
+
+    pub(crate) fn clear_plan_pause_errors(&mut self) {
+        let limit = parchmint_assistant_api::AssistantError::PlanUsageLimitReached.to_string();
+        for thread in self.assistant_threads.values_mut().chain(
+            self.assistant_archived_threads
+                .values_mut()
+                .map(|(_, thread)| thread),
+        ) {
+            if thread
+                .error
+                .as_ref()
+                .is_some_and(|error| error.contains(&limit))
+            {
+                thread.error = None;
+            }
+        }
+    }
+
+    pub(crate) fn cancel_chatgpt_sign_in(&self) {
+        if let Some(cancelled) = &self.assistant_settings.plan_cancel {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     pub(crate) fn assistant_settings(&self) -> &AssistantSettingsState {
         &self.assistant_settings
     }
@@ -6614,8 +6730,8 @@ impl ProjectWorkspace {
         &mut self.assistant_settings
     }
 
-    pub(crate) fn assistant_thread(&self, tab: AssistantDockTab) -> Option<&AssistantThread> {
-        self.assistant_threads.get(&tab)
+    pub(crate) fn assistant_thread(&self, _tab: AssistantDockTab) -> Option<&AssistantThread> {
+        self.assistant_threads.get(&AssistantDockTab::Ask)
     }
 
     pub(crate) fn assistant_return(&self) -> Option<&AssistantReturnLocation> {
@@ -6660,44 +6776,45 @@ impl ProjectWorkspace {
         }
     }
 
-    pub(crate) fn assistant_thread_mut(&mut self, tab: AssistantDockTab) -> &mut AssistantThread {
-        match self.assistant_threads.entry(tab) {
+    pub(crate) fn assistant_thread_mut(&mut self, _tab: AssistantDockTab) -> &mut AssistantThread {
+        match self.assistant_threads.entry(AssistantDockTab::Ask) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(AssistantThread::new())
-            }
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(AssistantThread {
+                mode: _tab,
+                ..AssistantThread::new()
+            }),
         }
     }
 
     pub(crate) fn assistant_thread_by_id_mut(
         &mut self,
-        tab: AssistantDockTab,
+        _tab: AssistantDockTab,
         id: &str,
     ) -> Option<&mut AssistantThread> {
         if self
             .assistant_threads
-            .get(&tab)
+            .get(&AssistantDockTab::Ask)
             .is_some_and(|thread| thread.id == id)
         {
-            return self.assistant_threads.get_mut(&tab);
+            return self.assistant_threads.get_mut(&AssistantDockTab::Ask);
         }
         self.assistant_archived_threads
             .get_mut(id)
-            .and_then(|(owner, thread)| (*owner == tab).then_some(thread))
+            .map(|(_, thread)| thread)
     }
 
     pub(crate) fn assistant_thread_by_id(
         &self,
-        tab: AssistantDockTab,
+        _tab: AssistantDockTab,
         id: &str,
     ) -> Option<&AssistantThread> {
         self.assistant_threads
-            .get(&tab)
+            .get(&AssistantDockTab::Ask)
             .filter(|thread| thread.id == id)
             .or_else(|| {
                 self.assistant_archived_threads
                     .get(id)
-                    .and_then(|(owner, thread)| (*owner == tab).then_some(thread))
+                    .map(|(_, thread)| thread)
             })
     }
 
@@ -6777,7 +6894,7 @@ impl ProjectWorkspace {
         finding: usize,
         evidence: usize,
     ) -> Option<AssistantEditOrigin> {
-        let thread = self.assistant_threads.get(&AssistantDockTab::Check)?;
+        let thread = self.assistant_threads.get(&AssistantDockTab::Ask)?;
         if thread.id != conversation_id {
             return None;
         }
@@ -6819,7 +6936,7 @@ impl ProjectWorkspace {
         require_current: bool,
     ) -> Option<parchmint_domain::ContinuityDecisionRecord> {
         use parchmint_domain::{CheckDecisionId, ContinuityCategory};
-        let thread = self.assistant_threads.get(&AssistantDockTab::Check)?;
+        let thread = self.assistant_threads.get(&AssistantDockTab::Ask)?;
         if thread.id != conversation_id {
             return None;
         }
@@ -6942,15 +7059,15 @@ impl ProjectWorkspace {
 
     pub(crate) fn assistant_conversation_choices(
         &self,
-        tab: AssistantDockTab,
+        _tab: AssistantDockTab,
     ) -> Vec<AssistantConversationChoice> {
         self.assistant_threads
-            .get(&tab)
+            .get(&AssistantDockTab::Ask)
             .into_iter()
             .chain(
                 self.assistant_archived_threads
                     .values()
-                    .filter_map(|(owner, thread)| (*owner == tab).then_some(thread)),
+                    .map(|(_, thread)| thread),
             )
             .map(|thread| AssistantConversationChoice {
                 id: thread.id.clone(),
@@ -7005,53 +7122,70 @@ impl ProjectWorkspace {
         &self,
     ) -> parchmint_ui_api::AssistantConversationState {
         use parchmint_assistant_api::AssistantMode;
-        let threads = self
-            .assistant_threads
-            .iter()
-            .map(|(tab, thread)| (*tab, thread, true))
-            .chain(
-                self.assistant_archived_threads
-                    .values()
-                    .map(|(tab, thread)| (*tab, thread, false)),
-            )
-            .filter_map(|(tab, thread, active)| {
-                let mode = match tab {
-                    AssistantDockTab::Ask => AssistantMode::Ask,
-                    AssistantDockTab::Check => AssistantMode::Check,
-                    AssistantDockTab::Research => AssistantMode::Research,
-                    AssistantDockTab::Notes => return None,
-                };
-                let mut interrupted_prompts = thread.interrupted_prompts.clone();
-                if let Some(pending) = &thread.pending
-                    && !interrupted_prompts.contains(&pending.prompt)
-                {
-                    interrupted_prompts.push(pending.prompt.clone());
-                }
-                Some(parchmint_ui_api::AssistantSavedThread {
-                    mode,
-                    id: thread.id.clone(),
-                    title: thread.title.clone(),
-                    auto_title: thread.auto_title,
-                    active,
-                    research_import: thread.research_import.as_ref().map(save_research_import),
-                    draft: thread.draft.clone(),
-                    turns: thread
-                        .turns
-                        .iter()
-                        .map(|turn| parchmint_ui_api::AssistantSavedTurn {
-                            question: turn.question.clone(),
-                            result: turn.result.clone(),
+        let threads =
+            self.assistant_threads
+                .values()
+                .map(|thread| (thread.mode, thread, true))
+                .chain(
+                    self.assistant_archived_threads
+                        .values()
+                        .map(|(_, thread)| (thread.mode, thread, false)),
+                )
+                .filter_map(|(tab, thread, active)| {
+                    let mode = match tab {
+                        AssistantDockTab::Ask => AssistantMode::Ask,
+                        AssistantDockTab::Check => AssistantMode::Check,
+                        AssistantDockTab::Research => AssistantMode::Research,
+                        AssistantDockTab::Notes => return None,
+                    };
+                    let mut interrupted_prompts = thread.interrupted_prompts.clone();
+                    let mut interrupted_modes: Vec<_> = (0..interrupted_prompts.len())
+                        .map(|i| {
+                            thread
+                                .interrupted_modes
+                                .get(i)
+                                .copied()
+                                .unwrap_or(thread.mode)
                         })
-                        .collect(),
-                    note_proposal: thread.note_proposal.clone(),
-                    interrupted_prompts,
-                    pinned_context: thread.pinned_context.iter().cloned().collect(),
-                    excluded_context: thread.excluded_context.iter().cloned().collect(),
-                    context_scope: thread.context_scope.clone(),
-                    selection_only: thread.selection_only,
+                        .collect();
+                    if let Some(pending) = &thread.pending
+                        && !interrupted_prompts.iter().zip(&interrupted_modes).any(
+                            |(prompt, mode)| prompt == &pending.prompt && *mode == pending.mode,
+                        )
+                    {
+                        interrupted_prompts.push(pending.prompt.clone());
+                        interrupted_modes.push(pending.mode);
+                    }
+                    Some(parchmint_ui_api::AssistantSavedThread {
+                        mode,
+                        id: thread.id.clone(),
+                        title: thread.title.clone(),
+                        auto_title: thread.auto_title,
+                        active,
+                        research_import: thread.research_import.as_ref().map(save_research_import),
+                        draft: thread.draft.clone(),
+                        turns: thread
+                            .turns
+                            .iter()
+                            .map(|turn| parchmint_ui_api::AssistantSavedTurn {
+                                mode: Some(turn.mode.request_mode()),
+                                question: turn.question.clone(),
+                                result: turn.result.clone(),
+                            })
+                            .collect(),
+                        note_proposal: thread.note_proposal.clone(),
+                        interrupted_prompts,
+                        interrupted_modes: interrupted_modes
+                            .into_iter()
+                            .map(AssistantDockTab::request_mode)
+                            .collect(),
+                        pinned_context: thread.pinned_context.iter().cloned().collect(),
+                        excluded_context: thread.excluded_context.iter().cloned().collect(),
+                        context_scope: thread.context_scope.clone(),
+                        selection_only: thread.selection_only,
+                    })
                 })
-            })
-            .collect();
+                .collect();
         parchmint_ui_api::AssistantConversationState {
             threads,
             research_import: None,
@@ -7066,7 +7200,7 @@ impl ProjectWorkspace {
         let mut restored: BTreeMap<AssistantDockTab, AssistantThread> = BTreeMap::new();
         let mut archived = BTreeMap::new();
         let mut ids = BTreeSet::new();
-        let mut active_modes = BTreeSet::new();
+        let mut active_selected = false;
         for saved in snapshot.threads {
             let tab = match saved.mode {
                 AssistantMode::Ask => AssistantDockTab::Ask,
@@ -7076,6 +7210,7 @@ impl ProjectWorkspace {
             let interrupted = !saved.interrupted_prompts.is_empty();
             let legacy = saved.id.is_empty();
             let thread = AssistantThread {
+                mode: tab,
                 id: if saved.id.is_empty() { stable_id_string(&research_import_nonce()) } else { saved.id },
                 title: if saved.title.trim().is_empty() { "New conversation".to_owned() } else { saved.title },
                 auto_title: saved.auto_title || legacy,
@@ -7088,13 +7223,14 @@ impl ProjectWorkspace {
                 draft: saved.draft,
                 draft_undo: Vec::new(),
                 draft_redo: Vec::new(),
-                turns: saved.turns.into_iter().map(|turn| AssistantTurn { question: turn.question, result: turn.result }).collect(),
+                turns: saved.turns.into_iter().map(|turn| AssistantTurn { mode: turn.mode.map(AssistantDockTab::from_mode).unwrap_or(tab), question: turn.question, result: turn.result }).collect(),
                 pending: None,
                 progress: Default::default(),
                 error: interrupted.then(|| "A previous request was interrupted and not sent again. The provider may still have charged for it.".into()),
                 next_request: 0,
                 note_proposal: saved.note_proposal,
                 edit_proposal: None,
+                interrupted_modes: (0..saved.interrupted_prompts.len()).map(|i| saved.interrupted_modes.get(i).copied().map(AssistantDockTab::from_mode).unwrap_or(tab)).collect(),
                 interrupted_prompts: saved.interrupted_prompts,
                 confirming_clear: false,
                 expanded_context: BTreeSet::new(),
@@ -7107,14 +7243,12 @@ impl ProjectWorkspace {
                 explicit_notes: None,
                 research_import: saved.research_import.map(restore_research_import),
             };
-            if !ids.insert(thread.id.clone())
-                || (saved.active && !active_modes.insert(tab))
-                || (tab != AssistantDockTab::Research && thread.research_import.is_some())
-            {
+            if !ids.insert(thread.id.clone()) {
                 return Err("Assistant history has invalid conversation identities; the existing file was preserved.".into());
             }
-            if saved.active || !restored.contains_key(&tab) {
-                if let Some(previous) = restored.insert(tab, thread) {
+            if restored.is_empty() || (saved.active && !active_selected) {
+                active_selected |= saved.active;
+                if let Some(previous) = restored.insert(AssistantDockTab::Ask, thread) {
                     archived.insert(previous.id.clone(), (tab, previous));
                 }
             } else {
@@ -7122,16 +7256,49 @@ impl ProjectWorkspace {
             }
         }
         if let Some(draft) = snapshot.research_import {
-            let thread = match restored.entry(AssistantDockTab::Research) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(AssistantThread::new())
-                }
+            let no_active = restored.is_empty();
+            let active_research = restored
+                .get(&AssistantDockTab::Ask)
+                .is_some_and(|thread| thread.mode == AssistantDockTab::Research);
+            let archived_research = archived.iter().find_map(|(id, (_, thread))| {
+                (thread.mode == AssistantDockTab::Research).then(|| id.clone())
+            });
+            let thread = if active_research {
+                restored
+                    .get_mut(&AssistantDockTab::Ask)
+                    .expect("active research checked")
+            } else {
+                let id = archived_research.unwrap_or_else(|| {
+                    let thread = AssistantThread {
+                        mode: AssistantDockTab::Research,
+                        ..AssistantThread::new()
+                    };
+                    let id = thread.id.clone();
+                    archived.insert(id.clone(), (AssistantDockTab::Research, thread));
+                    id
+                });
+                &mut archived
+                    .get_mut(&id)
+                    .expect("research conversation inserted")
+                    .1
             };
             if thread.research_import.is_some() {
                 return Err("Assistant history has conflicting research drafts; the existing file was preserved.".into());
             }
             thread.research_import = Some(restore_research_import(draft));
+            if no_active {
+                let id = thread.id.clone();
+                let (_, thread) = archived
+                    .remove(&id)
+                    .expect("research conversation inserted");
+                restored.insert(AssistantDockTab::Ask, thread);
+            }
+        }
+        if let Some(thread) = restored.get(&AssistantDockTab::Ask) {
+            self.last_assistant_tab = thread.mode;
+            if self.assistant_tab != AssistantDockTab::Notes {
+                self.assistant_tab = thread.mode;
+            }
         }
         self.assistant_threads = restored;
         self.assistant_archived_threads = archived;
@@ -7152,20 +7319,19 @@ impl ProjectWorkspace {
     fn research_thread_for_import(&mut self, nonce: [u8; 16]) -> Option<&mut AssistantThread> {
         if self
             .assistant_threads
-            .get(&AssistantDockTab::Research)
+            .get(&AssistantDockTab::Ask)
             .and_then(|thread| thread.research_import.as_ref())
             .is_some_and(|draft| draft.nonce == nonce)
         {
-            return self.assistant_threads.get_mut(&AssistantDockTab::Research);
+            return self.assistant_threads.get_mut(&AssistantDockTab::Ask);
         }
         self.assistant_archived_threads
             .values_mut()
-            .find_map(|(tab, thread)| {
-                (*tab == AssistantDockTab::Research
-                    && thread
-                        .research_import
-                        .as_ref()
-                        .is_some_and(|draft| draft.nonce == nonce))
+            .find_map(|(_, thread)| {
+                (thread
+                    .research_import
+                    .as_ref()
+                    .is_some_and(|draft| draft.nonce == nonce))
                 .then_some(thread)
             })
     }
@@ -7272,10 +7438,8 @@ impl ProjectWorkspace {
                     .cancelled
                     .store(true, std::sync::atomic::Ordering::Release);
                 thread.progress = Default::default();
-                if pending.edit_origin.is_none()
-                    && !thread.interrupted_prompts.contains(&pending.prompt)
-                {
-                    thread.interrupted_prompts.push(pending.prompt);
+                if pending.edit_origin.is_none() {
+                    thread.remember_interrupted(pending.prompt, pending.mode);
                 }
                 thread.error = Some("The request was interrupted and will not be sent again. The provider may still charge for it.".into());
                 interrupted = true;
@@ -8153,11 +8317,35 @@ impl ProjectWorkspace {
             self.tab_context = None;
             self.comment_context = None;
         }
+        if matches!(
+            &message,
+            ProjectMessage::SetAssistantProvider(_)
+                | ProjectMessage::SetAssistantModel(_)
+                | ProjectMessage::SetAssistantEndpoint(_)
+                | ProjectMessage::SetAssistantAuthentication(_)
+                | ProjectMessage::SetAssistantKey(_)
+                | ProjectMessage::SetAssistantSessionOnly(_)
+                | ProjectMessage::SetAssistantFunctionTools(_)
+                | ProjectMessage::SetAssistantStreaming(_)
+                | ProjectMessage::SetAssistantBudget(_)
+                | ProjectMessage::SetAssistantWarning(_)
+                | ProjectMessage::SetAssistantResetDay(_)
+                | ProjectMessage::SelectSettingsCategory(_)
+                | ProjectMessage::CancelChatGptPlanConnection
+                | ProjectMessage::ConfirmDiscardSettings
+                | ProjectMessage::DismissModal
+        ) {
+            self.cancel_chatgpt_sign_in();
+        }
         match message {
             ProjectMessage::SelectAssistantTab(tab) => {
                 self.assistant_tab = tab;
                 if tab != AssistantDockTab::Notes {
-                    self.assistant_thread_mut(tab);
+                    self.last_assistant_tab = tab;
+                    let thread = self.assistant_thread_mut(tab);
+                    thread.mode = tab;
+                    thread.explicit_notes = None;
+                    thread.context_controls_open = false;
                 }
                 Vec::new()
             }
@@ -8168,12 +8356,12 @@ impl ProjectWorkspace {
                 self.assistant_thread_mut(tab);
                 let titles = self
                     .assistant_threads
-                    .get(&tab)
+                    .get(&AssistantDockTab::Ask)
                     .into_iter()
                     .chain(
                         self.assistant_archived_threads
                             .values()
-                            .filter_map(|(owner, thread)| (*owner == tab).then_some(thread)),
+                            .map(|(_, thread)| thread),
                     )
                     .map(|thread| thread.title.clone())
                     .collect::<BTreeSet<_>>();
@@ -8185,6 +8373,7 @@ impl ProjectWorkspace {
                 }
                 let current = self.assistant_thread_mut(tab);
                 let next = AssistantThread {
+                    mode: tab,
                     title,
                     pinned_context: current.pinned_context.clone(),
                     excluded_context: current.excluded_context.clone(),
@@ -8192,26 +8381,34 @@ impl ProjectWorkspace {
                     selection_only: current.selection_only,
                     ..AssistantThread::new()
                 };
-                if let Some(previous) = self.assistant_threads.insert(tab, next) {
+                if let Some(previous) = self.assistant_threads.insert(AssistantDockTab::Ask, next) {
                     self.assistant_archived_threads
                         .insert(previous.id.clone(), (tab, previous));
                 }
                 Vec::new()
             }
             ProjectMessage::SelectAssistantConversation { tab, id } => {
-                if self
+                let exists = self
                     .assistant_threads
-                    .get(&tab)
+                    .get(&AssistantDockTab::Ask)
                     .is_some_and(|thread| thread.id == id)
-                {
-                    self.assistant_thread_mut(tab).list_open = false;
+                    || self.assistant_archived_threads.contains_key(&id);
+                if !exists {
                     return Vec::new();
                 }
                 if self
-                    .assistant_archived_threads
-                    .get(&id)
-                    .is_none_or(|(owner, _)| *owner != tab)
+                    .assistant_threads
+                    .get(&AssistantDockTab::Ask)
+                    .is_some_and(|thread| thread.id == id)
                 {
+                    let thread = self.assistant_thread_mut(tab);
+                    thread.list_open = false;
+                    let mode = thread.mode;
+                    self.assistant_tab = mode;
+                    self.last_assistant_tab = mode;
+                    return Vec::new();
+                }
+                if !self.assistant_archived_threads.contains_key(&id) {
                     return Vec::new();
                 }
                 let (_, mut next) = self
@@ -8219,7 +8416,10 @@ impl ProjectWorkspace {
                     .remove(&id)
                     .expect("conversation checked");
                 next.list_open = false;
-                if let Some(previous) = self.assistant_threads.insert(tab, next) {
+                next.explicit_notes = None;
+                self.assistant_tab = next.mode;
+                self.last_assistant_tab = next.mode;
+                if let Some(previous) = self.assistant_threads.insert(AssistantDockTab::Ask, next) {
                     self.assistant_archived_threads
                         .insert(previous.id.clone(), (tab, previous));
                 }
@@ -8290,10 +8490,10 @@ impl ProjectWorkspace {
                 Vec::new()
             }
             ProjectMessage::ConfirmAssistantConversationDelete {
-                tab,
+                tab: _,
                 conversation_id,
             } => {
-                let Some(current) = self.assistant_threads.get(&tab) else {
+                let Some(current) = self.assistant_threads.get(&AssistantDockTab::Ask) else {
                     return Vec::new();
                 };
                 if current.id != conversation_id
@@ -8307,7 +8507,7 @@ impl ProjectWorkspace {
                 }
                 let mut removed = self
                     .assistant_threads
-                    .remove(&tab)
+                    .remove(&AssistantDockTab::Ask)
                     .expect("conversation checked");
                 if let Some(pending) = removed.pending.take() {
                     pending
@@ -8317,7 +8517,10 @@ impl ProjectWorkspace {
                 let replacement = self
                     .assistant_archived_threads
                     .iter()
-                    .find_map(|(id, (owner, _))| (*owner == tab).then(|| id.clone()));
+                    .next()
+                    .map(|(id, _)| id.clone());
+                #[allow(clippy::unwrap_or_default)]
+                // A new conversation needs a fresh ID and title.
                 let next = replacement
                     .and_then(|id| {
                         self.assistant_archived_threads
@@ -8325,8 +8528,57 @@ impl ProjectWorkspace {
                             .map(|(_, thread)| thread)
                     })
                     .unwrap_or_else(AssistantThread::new);
-                self.assistant_threads.insert(tab, next);
+                self.assistant_tab = next.mode;
+                self.last_assistant_tab = next.mode;
+                self.assistant_threads.insert(AssistantDockTab::Ask, next);
                 Vec::new()
+            }
+            ProjectMessage::RestoreAssistantRequest {
+                conversation_id,
+                index,
+            } => {
+                let Some(thread) =
+                    self.assistant_thread_by_id_mut(AssistantDockTab::Ask, &conversation_id)
+                else {
+                    return Vec::new();
+                };
+                if thread.pending.is_some() || !thread.draft.is_empty() {
+                    return Vec::new();
+                }
+                let Some(prompt) = thread.interrupted_prompts.get(index).cloned() else {
+                    return Vec::new();
+                };
+                let mode = thread
+                    .interrupted_modes
+                    .get(index)
+                    .copied()
+                    .unwrap_or(thread.mode);
+                thread.mode = mode;
+                thread.explicit_notes = None;
+                thread.draft_editor = text_editor::Content::with_text(&prompt);
+                thread.draft = prompt;
+                self.assistant_tab = mode;
+                self.last_assistant_tab = mode;
+                Vec::new()
+            }
+            ProjectMessage::AskWithDocumentNotes => {
+                if self
+                    .assistant_thread(AssistantDockTab::Ask)
+                    .is_some_and(|thread| thread.pending.is_some() || thread.selection_only)
+                {
+                    return Vec::new();
+                }
+                self.update(ProjectMessage::SelectAssistantTab(AssistantDockTab::Ask));
+                let thread = self.assistant_thread_mut(AssistantDockTab::Ask);
+                if thread.draft.trim().is_empty() {
+                    thread.draft = "What do my notes say?".into();
+                    thread.draft_editor = text_editor::Content::with_text(&thread.draft);
+                }
+                let conversation_id = thread.id.clone();
+                self.update(ProjectMessage::SetAssistantNotes {
+                    conversation_id,
+                    choice: AssistantNotesChoice::CurrentDocument,
+                })
             }
             ProjectMessage::SetAssistantDraft {
                 tab,
@@ -8473,6 +8725,13 @@ impl ProjectWorkspace {
                 }
                 Vec::new()
             }
+            ProjectMessage::SetActiveAssistantContextControls(open) => {
+                let tab = self.assistant_tab;
+                if matches!(tab, AssistantDockTab::Ask | AssistantDockTab::Check) {
+                    self.assistant_thread_mut(tab).context_controls_open = open;
+                }
+                Vec::new()
+            }
             ProjectMessage::SetAssistantContextScope {
                 tab,
                 conversation_id,
@@ -8512,6 +8771,9 @@ impl ProjectWorkspace {
                 conversation_id,
                 choice,
             } => {
+                if self.assistant_tab != AssistantDockTab::Ask {
+                    return Vec::new();
+                }
                 let project_revision = self.project_revision();
                 let tree_hash = self.assistant_note_tree_hash();
                 let current = self
@@ -8597,6 +8859,7 @@ impl ProjectWorkspace {
                     thread.expanded_context.clear();
                     thread.expanded_findings.clear();
                     thread.interrupted_prompts.clear();
+                    thread.interrupted_modes.clear();
                     thread.note_proposal = None;
                     thread.edit_proposal = None;
                     thread.error = None;
@@ -8818,7 +9081,12 @@ impl ProjectWorkspace {
                         self.assistant_settings.profile.model = default_openai;
                     }
                 }
-                if provider != parchmint_preferences::AssistantProvider::OpenAiCompatible {
+                if provider != parchmint_preferences::AssistantProvider::OpenAiCompatible
+                    && !(provider == parchmint_preferences::AssistantProvider::OpenAi
+                        && self.assistant_settings.profile.provider == provider
+                        && self.assistant_settings.profile.authentication
+                            == parchmint_preferences::AssistantAuthentication::ChatGptPlan)
+                {
                     self.assistant_settings.profile.authentication =
                         parchmint_preferences::AssistantAuthentication::ApiKey;
                 }
@@ -8831,6 +9099,12 @@ impl ProjectWorkspace {
                     self.assistant_settings.edit_generation.saturating_add(1);
                 self.assistant_settings.profile.model = model;
                 self.assistant_settings.dirty = true;
+                Vec::new()
+            }
+            ProjectMessage::SetAssistantModelPickerOpen(_)
+            | ProjectMessage::ChooseAssistantModel(_) => Vec::new(),
+            ProjectMessage::FilterAssistantModels(filter) => {
+                self.assistant_settings.model_filter = filter.chars().take(256).collect();
                 Vec::new()
             }
             ProjectMessage::SetAssistantEndpoint(endpoint) => {
@@ -8902,6 +9176,36 @@ impl ProjectWorkspace {
                     self.assistant_settings.edit_generation.saturating_add(1);
                 self.assistant_settings.reset_draft = value;
                 self.assistant_settings.dirty = true;
+                Vec::new()
+            }
+            ProjectMessage::BeginChatGptPlanConnection => {
+                self.assistant_settings.pending_plan_account = None;
+                self.assistant_settings.confirm_chatgpt = true;
+                Vec::new()
+            }
+            ProjectMessage::BeginChatGptAccountConnection(key) => {
+                if self
+                    .assistant_settings
+                    .saved_profile
+                    .chatgpt_account_choices()
+                    .iter()
+                    .any(|account| account.key == key)
+                {
+                    self.assistant_settings.pending_plan_account = Some(key);
+                    self.assistant_settings.confirm_chatgpt = true;
+                }
+                Vec::new()
+            }
+            ProjectMessage::DismissChatGptWelcome => {
+                self.assistant_settings.plan_welcome = false;
+                Vec::new()
+            }
+            ProjectMessage::RetryChatGptPlan => Vec::new(),
+            ProjectMessage::CancelChatGptPlanConnection => {
+                self.assistant_settings.confirm_chatgpt = false;
+                Vec::new()
+            }
+            ProjectMessage::ConnectChatGptPlan | ProjectMessage::DisconnectChatGptPlan => {
                 Vec::new()
             }
             ProjectMessage::SaveAssistantSettings | ProjectMessage::RemoveAssistantKey => {
@@ -11600,6 +11904,7 @@ mod tests {
                     turns: Vec::new(),
                     note_proposal: None,
                     interrupted_prompts: Vec::new(),
+                    interrupted_modes: Vec::new(),
                     pinned_context: Vec::new(),
                     excluded_context: Vec::new(),
                     context_scope: None,
@@ -11663,6 +11968,228 @@ mod tests {
     }
 
     #[test]
+    fn assistant_modes_share_a_conversation_and_clear_one_request_consent() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let thread = workspace.assistant_thread_mut(Tab::Ask);
+        let id = thread.id.clone();
+        thread.draft = "Keep this draft".into();
+        thread.excluded_context.insert("private".into());
+        thread.explicit_notes = Some(parchmint_ui_api::AssistantExplicitNotes::Project {
+            project_revision: 0,
+            tree_hash: [1; 32],
+        });
+        workspace.update(Msg::SelectAssistantTab(Tab::Research));
+        let thread = workspace.assistant_thread(Tab::Research).unwrap();
+        assert_eq!(thread.id, id);
+        assert_eq!(thread.draft, "Keep this draft");
+        assert!(thread.explicit_notes.is_none());
+        assert!(thread.excluded_context.contains("private"));
+        assert_eq!(
+            workspace.assistant_conversation_choices(Tab::Check).len(),
+            1
+        );
+        workspace.update(Msg::SelectAssistantTab(Tab::Check));
+        assert_eq!(workspace.assistant_thread(Tab::Check).unwrap().id, id);
+        assert_eq!(
+            workspace.assistant_conversation_snapshot().threads[0].mode,
+            parchmint_assistant_api::AssistantMode::Check
+        );
+    }
+
+    #[test]
+    fn interrupted_request_restores_its_mode_without_resending() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Research));
+        let thread = workspace.assistant_thread_mut(Tab::Research);
+        let id = thread.id.clone();
+        thread.remember_interrupted("Check the scene".into(), Tab::Check);
+        let saved = workspace.assistant_conversation_snapshot();
+        let mut reopened = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        reopened.restore_assistant_conversations(saved).unwrap();
+        reopened.update(Msg::RestoreAssistantRequest {
+            conversation_id: id,
+            index: 0,
+        });
+        assert_eq!(reopened.assistant_tab(), Tab::Check);
+        let thread = reopened.assistant_thread(Tab::Check).unwrap();
+        assert_eq!(thread.draft, "Check the scene");
+        assert!(thread.pending.is_none());
+        assert!(thread.explicit_notes.is_none());
+    }
+
+    #[test]
+    fn legacy_mode_conversations_are_all_preserved_in_one_list() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let mut saved = workspace.assistant_conversation_snapshot();
+        let template = saved.threads[0].clone();
+        for (id, mode) in [
+            (
+                "legacy-check",
+                parchmint_assistant_api::AssistantMode::Check,
+            ),
+            (
+                "legacy-web",
+                parchmint_assistant_api::AssistantMode::Research,
+            ),
+        ] {
+            let mut other = template.clone();
+            other.id = id.into();
+            other.mode = mode;
+            other.draft = id.into();
+            saved.threads.push(other);
+        }
+        workspace.restore_assistant_conversations(saved).unwrap();
+        assert_eq!(workspace.assistant_conversation_choices(Tab::Ask).len(), 3);
+        assert_eq!(
+            workspace
+                .assistant_conversation_snapshot()
+                .threads
+                .iter()
+                .filter(|thread| thread.active)
+                .count(),
+            1
+        );
+        workspace.update(Msg::SelectAssistantConversation {
+            tab: Tab::Ask,
+            id: "legacy-web".into(),
+        });
+        assert_eq!(workspace.assistant_tab(), Tab::Research);
+        assert_eq!(
+            workspace.assistant_thread(Tab::Research).unwrap().draft,
+            "legacy-web"
+        );
+    }
+
+    #[test]
+    fn notes_bridge_preserves_existing_draft_and_selection_boundary() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        workspace.assistant_thread_mut(Tab::Ask).draft = "My unfinished question".into();
+        workspace.update(Msg::SelectAssistantTab(Tab::Notes));
+        workspace.update(Msg::AskWithDocumentNotes);
+        assert_eq!(
+            workspace.assistant_thread(Tab::Ask).unwrap().draft,
+            "My unfinished question"
+        );
+        assert!(
+            workspace
+                .assistant_thread(Tab::Ask)
+                .unwrap()
+                .pending
+                .is_none()
+        );
+        workspace.assistant_thread_mut(Tab::Ask).selection_only = true;
+        workspace.update(Msg::SelectAssistantTab(Tab::Notes));
+        workspace.update(Msg::AskWithDocumentNotes);
+        assert_eq!(workspace.assistant_tab(), Tab::Notes);
+        assert!(workspace.assistant_thread(Tab::Ask).unwrap().selection_only);
+    }
+
+    #[test]
+    fn account_connection_requires_a_known_registration_and_confirmation() {
+        use super::ProjectMessage as Msg;
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace
+            .assistant_settings_mut()
+            .saved_profile
+            .chatgpt_accounts
+            .push(parchmint_preferences::ChatGptAccountRegistration {
+                key: "account-one".into(),
+                label: "Author · one".into(),
+                registration: "{}".into(),
+            });
+        workspace.update(Msg::BeginChatGptAccountConnection("missing".into()));
+        assert!(!workspace.assistant_settings().confirm_chatgpt);
+        workspace.update(Msg::BeginChatGptAccountConnection("account-one".into()));
+        assert!(workspace.assistant_settings().confirm_chatgpt);
+        assert_eq!(
+            workspace
+                .assistant_settings()
+                .pending_plan_account
+                .as_deref(),
+            Some("account-one")
+        );
+        workspace.update(Msg::CancelChatGptPlanConnection);
+        workspace.update(Msg::BeginChatGptPlanConnection);
+        assert!(
+            workspace
+                .assistant_settings()
+                .pending_plan_account
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn clearing_plan_pause_never_replays_or_discards_a_request() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let thread = workspace.assistant_thread_mut(Tab::Ask);
+        thread.draft = "Retained question".into();
+        thread.error =
+            Some(parchmint_assistant_api::AssistantError::PlanUsageLimitReached.to_string());
+        workspace.clear_plan_pause_errors();
+        let thread = workspace.assistant_thread(Tab::Ask).unwrap();
+        assert_eq!(thread.draft, "Retained question");
+        assert!(thread.pending.is_none());
+        assert!(thread.error.is_none());
+    }
+
+    #[test]
+    fn sign_in_is_cancelled_by_settings_edits_and_explicit_cancel() {
+        use super::ProjectMessage as Msg;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        workspace.assistant_settings_mut().plan_cancel = Some(cancelled.clone());
+        workspace.update(Msg::SetAssistantModel("different-model".into()));
+        assert!(cancelled.load(Ordering::Acquire));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        workspace.assistant_settings_mut().plan_cancel = Some(cancelled.clone());
+        workspace.update(Msg::CancelChatGptPlanConnection);
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn legacy_global_research_preview_keeps_its_research_owner() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Research));
+        let research_id = workspace
+            .assistant_thread(Tab::Research)
+            .unwrap()
+            .id
+            .clone();
+        workspace.update(Msg::BeginManualResearchImport);
+        let nonce = workspace.research_import().unwrap().nonce;
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        let mut snapshot = workspace.assistant_conversation_snapshot();
+        let research = snapshot
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == research_id)
+            .unwrap();
+        snapshot.research_import = research.research_import.take();
+        workspace.restore_assistant_conversations(snapshot).unwrap();
+        assert!(workspace.research_import().is_none());
+        workspace.update(Msg::SelectAssistantConversation {
+            tab: Tab::Ask,
+            id: research_id,
+        });
+        assert_eq!(workspace.assistant_tab(), Tab::Research);
+        assert_eq!(workspace.research_import().unwrap().nonce, nonce);
+    }
+
+    #[test]
     fn research_import_completion_stays_with_its_conversation() {
         use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
         let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
@@ -11702,6 +12229,7 @@ mod tests {
                 turns: Vec::new(),
                 note_proposal: Some("proposed note".into()),
                 interrupted_prompts: vec!["unfinished question".into()],
+                interrupted_modes: vec![parchmint_assistant_api::AssistantMode::Ask],
                 pinned_context: Vec::new(),
                 excluded_context: Vec::new(),
                 context_scope: None,
@@ -11773,7 +12301,7 @@ mod tests {
         });
         assert_eq!(
             workspace.assistant_thread(Tab::Ask).unwrap().explicit_notes,
-            expected
+            None
         );
         workspace.update(Msg::SetAssistantDraft {
             tab: Tab::Ask,

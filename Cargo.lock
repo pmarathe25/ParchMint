@@ -3372,6 +3372,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "parchmint-chatgpt-auth"
+version = "0.1.3"
+dependencies = [
+ "base64 0.22.1",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "subtle",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "parchmint-content-type"
 version = "0.1.3"
 dependencies = [
@@ -3401,6 +3416,7 @@ dependencies = [
  "parchmint-assistant-budget",
  "parchmint-assistant-core",
  "parchmint-assistant-http",
+ "parchmint-chatgpt-auth",
  "parchmint-diagnostics",
  "parchmint-domain",
  "parchmint-editor-api",

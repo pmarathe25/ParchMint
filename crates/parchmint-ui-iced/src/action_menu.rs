@@ -54,7 +54,25 @@ pub(crate) fn anchored_menu<'a, Message: Clone + 'a>(
     theme: ParchMintTheme,
     width: f32,
 ) -> Element<'a, Message> {
+    anchored_menu_with_selection(
+        trigger,
+        options
+            .into_iter()
+            .map(|(label, message)| (label, message, false))
+            .collect(),
+        theme,
+        width,
+    )
+}
+
+pub(crate) fn anchored_menu_with_selection<'a, Message: Clone + 'a>(
+    trigger: Element<'a, ()>,
+    options: Vec<(String, Message, bool)>,
+    theme: ParchMintTheme,
+    width: f32,
+) -> Element<'a, Message> {
     Element::new(ActionMenu {
+        dismiss_on: None,
         horizontal: false,
         menu_content: None,
         on_toggle: None,
@@ -63,9 +81,10 @@ pub(crate) fn anchored_menu<'a, Message: Clone + 'a>(
         enabled: !options.is_empty(),
         options: options
             .into_iter()
-            .map(|(label, message)| Choice {
+            .map(|(label, message, active)| Choice {
                 label,
                 message,
+                active,
                 icon: None,
                 target: None,
                 divider_before: false,
@@ -88,6 +107,7 @@ pub(crate) fn menu_with_footer<'a, Message: Clone + 'a>(
         .map(|(label, message)| Choice {
             label,
             message,
+            active: false,
             icon: None,
             target: None,
             divider_before: false,
@@ -96,11 +116,13 @@ pub(crate) fn menu_with_footer<'a, Message: Clone + 'a>(
     options.push(Choice {
         label: footer.0,
         message: footer.1,
+        active: false,
         icon: None,
         target: Some(footer.2),
         divider_before: true,
     });
     Element::new(ActionMenu {
+        dismiss_on: None,
         horizontal: false,
         menu_content: None,
         on_toggle: None,
@@ -114,6 +136,7 @@ pub(crate) fn menu_with_footer<'a, Message: Clone + 'a>(
 }
 
 struct ActionMenu<'a, Message> {
+    dismiss_on: Option<fn(&Message) -> bool>,
     horizontal: bool,
     on_toggle: Option<fn(bool) -> Message>,
     menu_content: Option<(Option<usize>, Element<'a, Message>)>,
@@ -191,12 +214,7 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
                 ..
             }) = event
             {
-                if self.panel.is_some()
-                    && !matches!(
-                        key,
-                        keyboard::key::Named::Escape | keyboard::key::Named::Tab
-                    )
-                {
+                if self.panel.is_some() && *key != keyboard::key::Named::Escape {
                     return;
                 }
                 match key {
@@ -367,7 +385,12 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
                     .overlay(overlay::Element::new(Box::new(PanelOverlay {
                         content,
                         tree: &mut state.menu,
+                        open: &mut state.open,
+                        on_toggle: self.on_toggle,
+                        dismiss_on: self.dismiss_on,
                         point: Point::new(point.x, point.y + bounds.height + 4.0),
+                        anchor_top: point.y,
+                        prefer_above: self.on_toggle.is_some(),
                         viewport: *viewport,
                     }))),
             );
@@ -400,7 +423,7 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
                             .color(theme.palette().primary_text),
                     );
                 }
-                let selected = state.selected == Some(index);
+                let selected = choice.active || state.selected == Some(index);
                 let button = components::semantic_button(label)
                     .width(if self.horizontal {
                         Length::Fixed(32.0)
@@ -481,6 +504,7 @@ struct Choice<Message> {
     icon: Option<Icon>,
     target: Option<crate::HarnessTarget>,
     divider_before: bool,
+    active: bool,
 }
 impl<Message> std::fmt::Display for Choice<Message> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -494,6 +518,7 @@ pub(crate) fn icon_menu<'a, Message: Clone + 'a>(
     theme: ParchMintTheme,
 ) -> Element<'a, Message> {
     Element::new(ActionMenu {
+        dismiss_on: None,
         horizontal: true,
         menu_content: None,
         on_toggle: None,
@@ -507,6 +532,7 @@ pub(crate) fn icon_menu<'a, Message: Clone + 'a>(
             .map(|(icon, label, target, message)| Choice {
                 label: label.to_owned(),
                 message,
+                active: false,
                 icon: Some(icon),
                 target: Some(target),
                 divider_before: false,
@@ -521,6 +547,7 @@ pub(crate) fn symbol_menu<'a, Message: Clone + 'a>(
     theme: ParchMintTheme,
 ) -> Element<'a, Message> {
     Element::new(ActionMenu {
+        dismiss_on: None,
         horizontal: true,
         menu_content: None,
         on_toggle: None,
@@ -553,6 +580,7 @@ pub(crate) fn symbol_menu<'a, Message: Clone + 'a>(
             .map(|(icon, label, message)| Choice {
                 icon: Some(icon),
                 label: label.into(),
+                active: false,
                 message,
                 target: None,
                 divider_before: false,
@@ -694,10 +722,51 @@ pub(crate) fn panel<'a, Message: Clone + 'a>(
     theme: ParchMintTheme,
     width: f32,
 ) -> Element<'a, Message> {
+    panel_inner(trigger, content, theme, width, None, None)
+}
+
+pub(crate) fn panel_with_toggle<'a, Message: Clone + 'a>(
+    trigger: Element<'a, ()>,
+    content: Element<'a, Message>,
+    theme: ParchMintTheme,
+    width: f32,
+    on_toggle: fn(bool) -> Message,
+) -> Element<'a, Message> {
+    panel_inner(trigger, content, theme, width, Some(on_toggle), None)
+}
+
+/// A searchable panel whose committed actions dismiss it; editing does not.
+pub(crate) fn panel_with_dismiss<'a, Message: Clone + 'a>(
+    trigger: Element<'a, ()>,
+    content: Element<'a, Message>,
+    theme: ParchMintTheme,
+    width: f32,
+    on_toggle: fn(bool) -> Message,
+    dismiss_on: fn(&Message) -> bool,
+) -> Element<'a, Message> {
+    panel_inner(
+        trigger,
+        content,
+        theme,
+        width,
+        Some(on_toggle),
+        Some(dismiss_on),
+    )
+}
+
+fn panel_inner<'a, Message: Clone + 'a>(
+    trigger: Element<'a, ()>,
+    content: Element<'a, Message>,
+    theme: ParchMintTheme,
+    width: f32,
+    on_toggle: Option<fn(bool) -> Message>,
+    dismiss_on: Option<fn(&Message) -> bool>,
+) -> Element<'a, Message> {
     Element::new(ActionMenu {
+        dismiss_on,
         horizontal: false,
         menu_content: None,
-        on_toggle: None,
+        on_toggle,
         trigger,
         panel: Some(
             container(content)
@@ -714,10 +783,15 @@ pub(crate) fn panel<'a, Message: Clone + 'a>(
 }
 
 struct PanelOverlay<'a, 'b, Message> {
+    open: &'a mut bool,
+    on_toggle: Option<fn(bool) -> Message>,
+    dismiss_on: Option<fn(&Message) -> bool>,
     viewport: Rectangle,
     content: &'a mut Element<'b, Message>,
     tree: &'a mut Tree,
     point: Point,
+    anchor_top: f32,
+    prefer_above: bool,
 }
 impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer>
     for PanelOverlay<'_, '_, Message>
@@ -728,14 +802,18 @@ impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer>
             renderer,
             &layout::Limits::new(Size::ZERO, bounds),
         );
-        let point = Point::new(
-            self.point
-                .x
-                .min((bounds.width - node.size().width).max(0.0)),
-            self.point
-                .y
-                .min((bounds.height - node.size().height).max(0.0)),
-        );
+        let margin = 8.0;
+        let max_x = (bounds.width - node.size().width - margin).max(margin);
+        let max_y = (bounds.height - node.size().height - margin).max(margin);
+        let fits_above = self.anchor_top >= node.size().height + margin + 4.0;
+        let y = if (self.prefer_above && fits_above)
+            || self.point.y + node.size().height > bounds.height - margin
+        {
+            self.anchor_top - node.size().height - 4.0
+        } else {
+            self.point.y
+        };
+        let point = Point::new(self.point.x.clamp(margin, max_x), y.clamp(margin, max_y));
         node.move_to(point)
     }
     fn update(
@@ -747,6 +825,21 @@ impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer>
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        let Some(dismiss_on) = self.dismiss_on else {
+            self.content.as_widget_mut().update(
+                self.tree,
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                &layout.bounds(),
+            );
+            return;
+        };
+        let mut messages = Vec::new();
+        let mut local = Shell::new(&mut messages);
         self.content.as_widget_mut().update(
             self.tree,
             event,
@@ -754,9 +847,24 @@ impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer>
             cursor,
             renderer,
             clipboard,
-            shell,
+            &mut local,
             &layout.bounds(),
         );
+        let dismissed = std::cell::Cell::new(false);
+        // Merge every shell effect, including the search field's IME request.
+        shell.merge(local, |message| {
+            if dismiss_on(&message) {
+                dismissed.set(true);
+            }
+            message
+        });
+        if dismissed.get() {
+            *self.open = false;
+            if let Some(on_toggle) = self.on_toggle {
+                shell.publish(on_toggle(false));
+            }
+            shell.request_redraw();
+        }
     }
     fn draw(
         &self,
@@ -857,6 +965,71 @@ mod tests {
             let mut count = 0;
             check(Layout::new(&node), &mut count);
             assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
+    fn searchable_panel_keeps_edits_open_and_dismisses_committed_choices() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum Message {
+            Filter,
+            Choose,
+            Toggled(bool),
+        }
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let mut content: Element<'_, Message> = iced::widget::column![
+            iced::widget::button(text("Filter")).on_press(Message::Filter),
+            iced::widget::button(text("Choose")).on_press(Message::Choose),
+        ]
+        .into();
+        let mut tree = Tree::new(&content);
+        let mut open = true;
+        let mut overlay = PanelOverlay {
+            content: &mut content,
+            tree: &mut tree,
+            open: &mut open,
+            on_toggle: Some(Message::Toggled),
+            dismiss_on: Some(|message| matches!(message, Message::Choose)),
+            point: Point::new(10.0, 10.0),
+            anchor_top: 0.0,
+            prefer_above: false,
+            viewport: Rectangle::with_size(Size::new(800.0, 600.0)),
+        };
+        let node = overlay.layout(&renderer, Size::new(800.0, 600.0));
+        for (index, expected) in [
+            (0, vec![Message::Filter]),
+            (1, vec![Message::Choose, Message::Toggled(false)]),
+        ] {
+            let position = Layout::new(&node)
+                .children()
+                .nth(index)
+                .unwrap()
+                .bounds()
+                .center();
+            let mut messages = Vec::new();
+            {
+                let mut shell = Shell::new(&mut messages);
+                for event in [
+                    mouse::Event::ButtonPressed(mouse::Button::Left),
+                    mouse::Event::ButtonReleased(mouse::Button::Left),
+                ] {
+                    overlay.update(
+                        &Event::Mouse(event),
+                        Layout::new(&node),
+                        mouse::Cursor::Available(position),
+                        &renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut shell,
+                    );
+                }
+            }
+            assert_eq!(messages, expected);
+            assert_eq!(*overlay.open, index == 0);
         }
     }
 

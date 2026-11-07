@@ -139,13 +139,11 @@ pub(crate) fn icon_sized<'a>(icon: Icon, size: u16) -> Svg<'a> {
             ),
             (
                 "chevron-down",
-                Handle::from_memory(include_bytes!("../assets/pencil/chevron-down.svg").as_slice()),
+                Handle::from_memory(production_icon_svg("chevron-down").unwrap().as_bytes()),
             ),
             (
                 "chevron-right",
-                Handle::from_memory(
-                    include_bytes!("../assets/pencil/chevron-right.svg").as_slice(),
-                ),
+                Handle::from_memory(production_icon_svg("chevron-right").unwrap().as_bytes()),
             ),
             (
                 "sidebar-toggle",
@@ -381,6 +379,9 @@ pub(crate) fn brand<'a>(size: u16) -> Svg<'a> {
     ))
     .width(u32::from(size))
     .height(u32::from(size))
+    .style(|theme: &iced::Theme, _| iced::widget::svg::Style {
+        color: Some(crate::components::presentation(theme).palette().pencil_icon),
+    })
 }
 
 #[cfg(test)]

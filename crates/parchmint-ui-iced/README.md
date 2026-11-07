@@ -147,7 +147,7 @@ Incoming panes retain readable text widths; moving cards draw as complete layers
 and drop placeholders stay at their destinations.
 
 The pencil icon pack lives in `assets/pencil/`. The Iced wrapper caches SVG
-handles and applies one muted brown per theme. Imported vectors use centered optical
+handles and applies a muted neutral tint per theme. Imported vectors use centered optical
 bounds and six translucent contours, reducing both parsing work and inconsistent sizing.
 `scripts/normalize-pencil-icons.py` reproduces normalization from the original packs. The corrected additions pack supplies
 the four inward arrows shared by card collapse and Exit focus. The main `parchmint-brand.svg` remains separate.

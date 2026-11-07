@@ -1,4 +1,4 @@
-//! Coalesced, ordered application-data persistence for private assistant chats.
+//! Coalesced project-local chat persistence with one-time application-data migration.
 
 use std::{
     fs::{self, OpenOptions},
@@ -26,8 +26,96 @@ struct State {
 
 struct Inner {
     path: PathBuf,
+    directories: Vec<DirectoryGuard>,
     state: Mutex<State>,
     changed: Condvar,
+}
+
+/// Keep the directories alive and reject replacement before every publication.
+/// The project lease is owned by the session; taking a second lease here is invalid.
+struct DirectoryGuard {
+    path: PathBuf,
+    handle: fs::File,
+}
+
+impl DirectoryGuard {
+    fn open(path: PathBuf) -> Result<Self, String> {
+        let metadata = fs::symlink_metadata(&path).map_err(|_| history_path_error())?;
+        if !metadata.is_dir() || unsafe_link(&metadata) {
+            return Err(history_path_error());
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Directory access, without FILE_SHARE_DELETE: keep the directory
+            // from being renamed/replaced while this store holds its handle.
+            options.custom_flags(0x0200_0000).share_mode(0x0000_0003);
+        }
+        let handle = options.open(&path).map_err(|_| history_path_error())?;
+        let guard = Self { path, handle };
+        guard.verify()?;
+        Ok(guard)
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        let current = fs::symlink_metadata(&self.path).map_err(|_| history_path_error())?;
+        if !current.is_dir()
+            || unsafe_link(&current)
+            || fs::canonicalize(&self.path).map_err(|_| history_path_error())? != self.path
+        {
+            return Err(history_path_error());
+        }
+        let retained = self.handle.metadata().map_err(|_| history_path_error())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (current.dev(), current.ino()) != (retained.dev(), retained.ino()) {
+                return Err(history_path_error());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if current.creation_time() != retained.creation_time() {
+                return Err(history_path_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn history_path_error() -> String {
+    "Assistant history location changed or is unsafe; reopen the project.".into()
+}
+
+fn unsafe_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn verify_directories(directories: &[DirectoryGuard]) -> Result<(), String> {
+    for directory in directories {
+        directory.verify()?;
+    }
+    Ok(())
+}
+
+fn regular_file_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !unsafe_link(&metadata) => Ok(true),
+        Ok(_) => Err(history_path_error()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(history_path_error()),
+    }
 }
 
 /// A project lease owns one store. Queueing is nonblocking; a single worker
@@ -52,34 +140,88 @@ impl ConversationStore {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let path = directory.join(format!("{name}.json"));
-        let snapshot = match fs::File::open(&path) {
+        let legacy = directory.join(format!("{name}.json"));
+        let marker = directory.join(format!("{name}.migrated"));
+        let mut directories = vec![DirectoryGuard::open(canonical.clone())?];
+        let mut parent = canonical;
+        for name in [".parchmint", "assistant"] {
+            verify_directories(&directories)?;
+            let child = parent.join(name);
+            match fs::symlink_metadata(&child) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&child).map_err(|_| history_path_error())?;
+                    sync_directory(&parent).map_err(|_| history_path_error())?;
+                }
+                Err(_) => return Err(history_path_error()),
+            }
+            directories.push(DirectoryGuard::open(child.clone())?);
+            parent = child;
+        }
+        restrict_directory(&parent).map_err(|_| history_path_error())?;
+        let path = parent.join("conversations.json");
+        let local_exists = regular_file_exists(&path)?;
+        let migrated = regular_file_exists(&marker)?;
+        let legacy_exists = !migrated && regular_file_exists(&legacy)?;
+        let source = if local_exists || !legacy_exists {
+            &path
+        } else {
+            &legacy
+        };
+        let snapshot = match fs::File::open(source) {
             Ok(file) => {
                 let bytes = read_history(file)?;
                 let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
                     "Assistant history is invalid; the existing file was preserved.".to_owned()
                 })?;
                 let version = value.get("version").and_then(serde_json::Value::as_u64);
-                if !matches!(version, Some(1 | 2)) {
+                if !matches!(version, Some(1..=3)) {
                     return Err("Assistant history uses an unsupported version; the existing file was preserved.".into());
                 }
-                let snapshot: AssistantConversationState =
+                let mut snapshot: AssistantConversationState =
                     serde_json::from_value(value.get("state").cloned().ok_or_else(|| {
                         "Assistant history is invalid; the existing file was preserved.".to_owned()
                     })?)
                     .map_err(|_| {
                         "Assistant history is invalid; the existing file was preserved.".to_owned()
                     })?;
-                validate_snapshot(&snapshot, version == Some(1))?;
+                let version = version.expect("version checked");
+                validate_snapshot(&snapshot, version)?;
+                if version < 3 {
+                    migrate_unified_conversations(&mut snapshot);
+                }
+                if !local_exists {
+                    publish_bytes(&path, &directories, 0, &bytes)?;
+                }
                 snapshot
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !local_exists
+                    && !legacy_exists =>
+            {
                 AssistantConversationState::default()
             }
             Err(_) => return Err("Could not read assistant history.".into()),
         };
+        if legacy_exists {
+            // Publish locally before retiring automatic import. Preserve the
+            // original JSON for manual recovery, but never import it twice.
+            // A crash between publication and this marker retries retirement
+            // on the next open, with the local copy taking precedence.
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            restrict_file(&mut options);
+            let file = options.open(&marker).map_err(|_| {
+                "Could not finish assistant history migration; the original was preserved."
+                    .to_owned()
+            })?;
+            file.sync_all().and_then(|_| sync_directory(directory))
+                .map_err(|_| "Could not durably finish assistant history migration; the original was preserved.".to_owned())?;
+        }
         Ok(Self(Arc::new(Inner {
             path,
+            directories,
             state: Mutex::new(State {
                 snapshot,
                 generation: 0,
@@ -191,7 +333,7 @@ fn read_history(reader: impl Read) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn validate_snapshot(snapshot: &AssistantConversationState, legacy: bool) -> Result<(), String> {
+fn validate_snapshot(snapshot: &AssistantConversationState, version: u64) -> Result<(), String> {
     let invalid = || {
         "Assistant history has invalid conversations; the existing file was preserved.".to_owned()
     };
@@ -199,26 +341,30 @@ fn validate_snapshot(snapshot: &AssistantConversationState, legacy: bool) -> Res
     let mut active_modes = std::collections::BTreeSet::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut imports = std::collections::BTreeSet::new();
+    let mut active_count = 0;
     for thread in &snapshot.threads {
         let mode = match thread.mode {
             parchmint_assistant_api::AssistantMode::Ask => 0,
             parchmint_assistant_api::AssistantMode::Check => 1,
             parchmint_assistant_api::AssistantMode::Research => 2,
         };
-        if legacy {
+        if version == 1 {
             if !modes.insert(mode) {
                 return Err(invalid());
             }
             continue;
         }
         modes.insert(mode);
+        active_count += usize::from(thread.active);
         if thread.id.is_empty()
             || thread.id.len() > 128
             || thread.title.trim().is_empty()
             || thread.title.chars().count() > 80
             || !ids.insert(&thread.id)
-            || (thread.active && !active_modes.insert(mode))
-            || (mode != 2 && thread.research_import.is_some())
+            || (version == 2 && thread.active && !active_modes.insert(mode))
+            || (version == 2 && mode != 2 && thread.research_import.is_some())
+            || (version == 3 && thread.interrupted_modes.len() != thread.interrupted_prompts.len())
+            || (version == 3 && thread.turns.iter().any(|turn| turn.mode.is_none()))
             || thread
                 .research_import
                 .as_ref()
@@ -227,10 +373,43 @@ fn validate_snapshot(snapshot: &AssistantConversationState, legacy: bool) -> Res
             return Err(invalid());
         }
     }
-    if !legacy && (snapshot.research_import.is_some() || modes != active_modes) {
+    if version != 1
+        && (snapshot.research_import.is_some()
+            || (version == 2 && modes != active_modes)
+            || (version == 3 && active_count != usize::from(!snapshot.threads.is_empty())))
+    {
         return Err(invalid());
     }
     Ok(())
+}
+
+fn migrate_unified_conversations(snapshot: &mut AssistantConversationState) {
+    let rank = |mode| match mode {
+        parchmint_assistant_api::AssistantMode::Ask => 0,
+        parchmint_assistant_api::AssistantMode::Check => 1,
+        parchmint_assistant_api::AssistantMode::Research => 2,
+    };
+    let selected = snapshot
+        .threads
+        .iter()
+        .enumerate()
+        .filter(|(_, thread)| thread.active)
+        .min_by_key(|(_, thread)| rank(thread.mode))
+        .or_else(|| {
+            snapshot
+                .threads
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, thread)| rank(thread.mode))
+        })
+        .map(|(index, _)| index);
+    for (index, thread) in snapshot.threads.iter_mut().enumerate() {
+        thread.active = Some(index) == selected;
+        for turn in &mut thread.turns {
+            turn.mode = Some(thread.mode);
+        }
+        thread.interrupted_modes = vec![thread.mode; thread.interrupted_prompts.len()];
+    }
 }
 
 #[cfg(windows)]
@@ -253,7 +432,7 @@ fn write_pending(inner: Arc<Inner>) {
             Ok(state) => (state.generation, state.snapshot.clone()),
             Err(_) => return,
         };
-        let result = write_snapshot(&inner.path, generation, &snapshot);
+        let result = write_snapshot(&inner.path, &inner.directories, generation, &snapshot);
         let Ok(mut state) = inner.state.lock() else {
             return;
         };
@@ -281,15 +460,13 @@ fn write_pending(inner: Arc<Inner>) {
 
 fn write_snapshot(
     path: &Path,
+    directories: &[DirectoryGuard],
     generation: u64,
     snapshot: &AssistantConversationState,
 ) -> Result<(), String> {
     let fail = || "Could not durably save assistant history.".to_owned();
-    let parent = path.parent().ok_or_else(fail)?;
-    validate_snapshot(snapshot, false)?;
-    fs::create_dir_all(parent).map_err(|_| fail())?;
-    restrict_directory(parent).map_err(|_| fail())?;
-    let bytes = serde_json::to_vec(&serde_json::json!({"version": 2, "state": snapshot}))
+    validate_snapshot(snapshot, 3)?;
+    let bytes = serde_json::to_vec(&serde_json::json!({"version": 3, "state": snapshot}))
         .map_err(|_| fail())?;
     if bytes.len() > MAX_BYTES {
         return Err(
@@ -297,6 +474,19 @@ fn write_snapshot(
                 .into(),
         );
     }
+    publish_bytes(path, directories, generation, &bytes)
+}
+
+fn publish_bytes(
+    path: &Path,
+    directories: &[DirectoryGuard],
+    generation: u64,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let fail = || "Could not durably save assistant history.".to_owned();
+    let parent = path.parent().ok_or_else(fail)?;
+    verify_directories(directories)?;
+    let before = history_file_stamp(path)?;
     let temporary = parent.join(format!(
         ".assistant-history-{}-{generation}-{}.tmp",
         std::process::id(),
@@ -307,17 +497,50 @@ fn write_snapshot(
         options.write(true).create_new(true);
         restrict_file(&mut options);
         let mut file = options.open(&temporary).map_err(|_| fail())?;
-        file.write_all(&bytes)
+        file.write_all(bytes)
             .and_then(|_| file.sync_all())
             .map_err(|_| fail())?;
         drop(file);
+        verify_directories(directories)?;
+        if history_file_stamp(path)? != before || !regular_file_exists(&temporary)? {
+            return Err(history_path_error());
+        }
         fs::rename(&temporary, path).map_err(|_| fail())?;
         sync_directory(parent).map_err(|_| fail())
     })();
-    if result.is_err() {
+    if result.is_err() && verify_directories(directories).is_ok() {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[derive(PartialEq, Eq)]
+struct HistoryFileStamp {
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    node: (u64, u64),
+}
+
+fn history_file_stamp(path: &Path) -> Result<Option<HistoryFileStamp>, String> {
+    if !regular_file_exists(path)? {
+        return Ok(None);
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|_| history_path_error())?;
+    if !metadata.is_file() || unsafe_link(&metadata) {
+        return Err(history_path_error());
+    }
+    Ok(Some(HistoryFileStamp {
+        length: metadata.len(),
+        modified: metadata.modified().ok(),
+        created: metadata.created().ok(),
+        #[cfg(unix)]
+        node: {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        },
+    }))
 }
 
 #[cfg(unix)]
@@ -356,8 +579,228 @@ mod tests {
     use parchmint_assistant_api::AssistantMode;
     use parchmint_ui_api::AssistantSavedThread;
 
+    fn cleanup(root: &Path) {
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("parchmint-assistant-")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn migration_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "parchmint-assistant-{label}-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let project = root.join("project");
+        let data = root.join("data");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let mut digest = Sha256::new();
+        digest.update(b"project");
+        digest.update([0]);
+        hash_path(&mut digest, &fs::canonicalize(&project).unwrap());
+        let name = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let legacy = data.join(format!("{name}.json"));
+        (root, project, data, legacy)
+    }
+
     #[test]
-    fn coalesced_drafts_survive_reopen_and_do_not_follow_project_copies() {
+    fn migrates_legacy_once_and_does_not_resurrect_deleted_conversations() {
+        for version in [1, 2] {
+            let (root, project, data, legacy) = migration_fixture("once");
+            let old = serde_json::to_vec(&serde_json::json!({"version":version,"state":{"threads":[{
+                "mode":"Ask","id":"old","title":"Old","active":true,"draft":"preserved draft","turns":[],"note_proposal":null,"interrupted_prompts":[]
+            }]}})).unwrap();
+            fs::write(&legacy, &old).unwrap();
+            let store = ConversationStore::open(&data, b"project", &project).unwrap();
+            assert_eq!(
+                store.snapshot().unwrap().threads[0].draft,
+                "preserved draft"
+            );
+            assert_eq!(fs::read(&store.0.path).unwrap(), old);
+            assert_eq!(fs::read(&legacy).unwrap(), old);
+            assert!(legacy.with_extension("migrated").is_file());
+            store.queue(AssistantConversationState::default()).unwrap();
+            store.flush().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&fs::read(&store.0.path).unwrap())
+                    .unwrap()["version"],
+                3
+            );
+            let path = store.0.path.clone();
+            drop(store);
+            let reopened = ConversationStore::open(&data, b"project", &project).unwrap();
+            assert!(reopened.snapshot().unwrap().threads.is_empty());
+            drop(reopened);
+            fs::remove_file(path).unwrap();
+            let reopened = ConversationStore::open(&data, b"project", &project).unwrap();
+            assert!(reopened.snapshot().unwrap().threads.is_empty());
+            drop(reopened);
+            assert_eq!(fs::read(legacy).unwrap(), old);
+            cleanup(&root);
+        }
+    }
+
+    #[test]
+    fn invalid_legacy_history_is_preserved_without_a_migration_marker() {
+        let (root, project, data, legacy) = migration_fixture("invalid-migration");
+        fs::write(&legacy, b"invalid legacy history").unwrap();
+        assert!(ConversationStore::open(&data, b"project", &project).is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), b"invalid legacy history");
+        assert!(!legacy.with_extension("migrated").exists());
+        assert!(
+            !project
+                .join(".parchmint/assistant/conversations.json")
+                .exists()
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn local_history_wins_when_migration_was_interrupted_before_retirement() {
+        let (root, project, data, legacy) = migration_fixture("interrupted-migration");
+        let store = ConversationStore::open(&data, b"project", &project).unwrap();
+        store.queue(AssistantConversationState::default()).unwrap();
+        store.flush().unwrap();
+        drop(store);
+        fs::write(&legacy, b"obsolete or invalid older history").unwrap();
+        let reopened = ConversationStore::open(&data, b"project", &project).unwrap();
+        assert!(reopened.snapshot().unwrap().threads.is_empty());
+        assert!(legacy.with_extension("migrated").exists());
+        drop(reopened);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn invalid_project_history_does_not_fall_back_to_legacy() {
+        let (root, project, data, legacy) = migration_fixture("invalid-local");
+        let store = ConversationStore::open(&data, b"project", &project).unwrap();
+        let path = store.0.path.clone();
+        drop(store);
+        fs::write(&path, b"preserve invalid local history").unwrap();
+        fs::write(&legacy, b"{\"version\":2,\"state\":{\"threads\":[]}}").unwrap();
+        assert!(ConversationStore::open(&data, b"project", &project).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"preserve invalid local history");
+        assert!(!legacy.with_extension("migrated").exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn version_two_migration_preserves_workflows_and_selects_one_active_conversation() {
+        let result = serde_json::json!({
+            "response": {"text":"Answer", "project_citations":[], "unverified_project_citations":[], "web_citations":[], "tool_calls":[], "usage":null},
+            "context":[], "context_truncated":false,
+            "estimated_cost_micros":null,"estimated_period_total_micros":null,
+            "usage_warning":null,"web_retrieved_at_unix_seconds":null,
+            "provider_binding":"provider","notes_derived":false
+        });
+        let threads: Vec<_> = ["Research", "Check", "Ask"]
+            .into_iter()
+            .map(|mode| {
+                serde_json::json!({
+                    "mode":mode,"id":mode,"title":mode,"active":true,"draft":mode,
+                    "turns":[{"question":"question","result":result}],
+                    "note_proposal":null,"interrupted_prompts":["pending"]
+                })
+            })
+            .collect();
+        let mut snapshot: AssistantConversationState =
+            serde_json::from_value(serde_json::json!({"threads":threads})).unwrap();
+        validate_snapshot(&snapshot, 2).unwrap();
+        assert!(validate_snapshot(&snapshot, 3).is_err());
+        migrate_unified_conversations(&mut snapshot);
+        validate_snapshot(&snapshot, 3).unwrap();
+        assert_eq!(snapshot.threads.len(), 3);
+        assert_eq!(
+            snapshot
+                .threads
+                .iter()
+                .filter(|thread| thread.active)
+                .count(),
+            1
+        );
+        assert_eq!(
+            snapshot
+                .threads
+                .iter()
+                .find(|thread| thread.active)
+                .unwrap()
+                .mode,
+            AssistantMode::Ask
+        );
+        for thread in &snapshot.threads {
+            assert_eq!(thread.turns[0].mode, Some(thread.mode));
+            assert_eq!(thread.interrupted_modes, [thread.mode]);
+            assert_eq!(thread.id, thread.draft);
+        }
+    }
+
+    #[test]
+    fn retains_directory_identity_for_root_and_both_metadata_components() {
+        for component in ["", ".parchmint", ".parchmint/assistant"] {
+            let (root, project, data, _) = migration_fixture("directory-identity");
+            let store = ConversationStore::open(&data, b"project", &project).unwrap();
+            let source = if component.is_empty() {
+                project.clone()
+            } else {
+                project.join(component)
+            };
+            let moved = root.join("moved");
+            #[cfg(unix)]
+            {
+                fs::rename(&source, &moved).unwrap();
+                fs::create_dir(&source).unwrap();
+                store.queue(AssistantConversationState::default()).unwrap();
+                assert!(store.flush().is_err());
+                assert!(fs::read_dir(&source).unwrap().next().is_none());
+            }
+            #[cfg(windows)]
+            {
+                assert!(fs::rename(&source, &moved).is_err());
+                store.queue(AssistantConversationState::default()).unwrap();
+                store.flush().unwrap();
+            }
+            drop(store);
+            cleanup(&root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_history_directories_and_files() {
+        use std::os::unix::fs::symlink;
+        for target in [
+            ".parchmint",
+            ".parchmint/assistant",
+            ".parchmint/assistant/conversations.json",
+        ] {
+            let (root, project, data, _) = migration_fixture("symlink");
+            let outside = root.join("outside");
+            let destination = project.join(target);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            if target.ends_with(".json") {
+                fs::write(&outside, b"do not touch").unwrap();
+            } else {
+                fs::create_dir(&outside).unwrap();
+            }
+            symlink(&outside, &destination).unwrap();
+            assert!(ConversationStore::open(&data, b"project", &project).is_err());
+            fs::remove_file(&destination).unwrap();
+            cleanup(&root);
+        }
+    }
+
+    #[test]
+    fn coalesced_drafts_survive_reopen_and_follow_project_copies() {
         let root = std::env::temp_dir().join(format!(
             "parchmint-assistant-history-{}-{}",
             std::process::id(),
@@ -383,6 +826,7 @@ mod tests {
                         turns: Vec::new(),
                         note_proposal: None,
                         interrupted_prompts: Vec::new(),
+                        interrupted_modes: Vec::new(),
                         pinned_context: Vec::new(),
                         excluded_context: Vec::new(),
                         context_scope: None,
@@ -397,23 +841,23 @@ mod tests {
         drop(store);
         let reopened = ConversationStore::open(&data, b"same-project-id", &project).unwrap();
         assert_eq!(reopened.snapshot().unwrap().threads[0].draft, "draft 19");
-        assert!(
+        let copied_directory = copy.join(".parchmint/assistant");
+        fs::create_dir_all(&copied_directory).unwrap();
+        fs::copy(&path, copied_directory.join("conversations.json")).unwrap();
+        assert_eq!(
             ConversationStore::open(&data, b"same-project-id", &copy)
                 .unwrap()
                 .snapshot()
                 .unwrap()
-                .threads
-                .is_empty()
+                .threads[0]
+                .draft,
+            "draft 19"
         );
         drop(reopened);
         fs::write(&path, b"invalid history").unwrap();
         assert!(ConversationStore::open(&data, b"same-project-id", &project).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"invalid history");
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(data).unwrap();
-        fs::remove_dir(project).unwrap();
-        fs::remove_dir(copy).unwrap();
-        fs::remove_dir(root).unwrap();
+        cleanup(&root);
     }
 
     #[test]
@@ -433,8 +877,8 @@ mod tests {
         assert!(state.threads[0].context_scope.is_none());
         assert!(!state.threads[0].selection_only);
         assert!(state.threads[0].id.is_empty());
-        assert!(validate_snapshot(&state, true).is_ok());
-        assert!(validate_snapshot(&state, false).is_err());
+        assert!(validate_snapshot(&state, 1).is_ok());
+        assert!(validate_snapshot(&state, 3).is_err());
     }
 
     #[test]
@@ -467,10 +911,7 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         assert!(ConversationStore::open(&data, b"project", &project).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(data).unwrap();
-        fs::remove_dir(project).unwrap();
-        fs::remove_dir(root).unwrap();
+        cleanup(&root);
     }
 
     #[test]
@@ -515,6 +956,7 @@ mod tests {
                 turns: Vec::new(),
                 note_proposal: None,
                 interrupted_prompts: Vec::new(),
+                interrupted_modes: Vec::new(),
                 pinned_context: Vec::new(),
                 excluded_context: Vec::new(),
                 context_scope: None,
@@ -541,10 +983,8 @@ mod tests {
                 .draft,
             "recovered draft"
         );
-        fs::remove_file(&store.0.path).unwrap();
-        fs::remove_dir(data).unwrap();
-        fs::remove_dir(project).unwrap();
-        fs::remove_dir(root).unwrap();
+        drop(store);
+        cleanup(&root);
     }
 
     #[test]
@@ -590,9 +1030,6 @@ mod tests {
             .read_exact(&mut prefix)
             .unwrap();
         assert_eq!(&prefix, b"preserve");
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(data).unwrap();
-        fs::remove_dir(project).unwrap();
-        fs::remove_dir(root).unwrap();
+        cleanup(&root);
     }
 }

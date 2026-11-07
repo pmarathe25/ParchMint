@@ -75,9 +75,13 @@ fn checkpoints_are_idempotent_and_named_unchanged_snapshots_are_committed() {
     let project = LockedProject::new("checkpoint");
     let version = ProjectVersion::named("Stable draft");
     project.write(&version);
-    let excluded: [(&str, &[u8]); 5] = [
+    let excluded: [(&str, &[u8]); 6] = [
         (".parchmint/recovery/pending.bin", b"recovery"),
         (".parchmint/cache/search.sqlite", b"cache"),
+        (
+            ".parchmint/assistant/conversations.json",
+            b"private conversations",
+        ),
         (".parchmint/workspace-layout.json", b"workspace"),
         (".parchmint/appearance.json", b"appearance"),
         (".parchmint/global-dictionary.txt", b"global"),
@@ -170,6 +174,7 @@ fn checkpoints_are_idempotent_and_named_unchanged_snapshots_are_committed() {
     assert!(restore_paths.iter().all(|path| {
         !path.starts_with(".parchmint/recovery/")
             && !path.starts_with(".parchmint/cache/")
+            && !path.starts_with(".parchmint/assistant/")
             && !path.contains("workspace")
             && !path.contains("appearance")
             && !path.contains("global-dictionary")

@@ -22,8 +22,10 @@ use sha2::{Digest, Sha256};
 
 mod anthropic_stream;
 mod compatible_stream;
+mod models;
 mod source_fetch;
 mod sse;
+pub use models::ProviderModel;
 pub use source_fetch::{FetchedResearchOriginal, SourceFetchError, fetch_research_original};
 
 const MAX_INPUT_BYTES: usize = 512 * 1024;
@@ -64,6 +66,8 @@ fn strip_previous_source_ids(text: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     OpenAiResponses,
+    /// User-authorized ChatGPT plan access, governed by SIWC preview rules.
+    ChatGptPlan,
     OpenAiCompatible,
     AnthropicMessages,
 }
@@ -99,6 +103,18 @@ pub struct StreamRequest<'a> {
 
 /// Mockable transport. Implementations must avoid logging request bodies and credentials.
 pub trait Transport: Send + Sync + 'static {
+    /// Read provider metadata without a request body. Redirects must be disabled.
+    fn get(
+        &self,
+        _url: &Url,
+        _protocol: Protocol,
+        _credential: Option<&SecretString>,
+        _timeout: Duration,
+        _max_response_bytes: usize,
+    ) -> Result<HttpResponse, AssistantError> {
+        Err(AssistantError::UnsupportedCapability)
+    }
+
     fn post(
         &self,
         url: &Url,
@@ -172,6 +188,42 @@ async fn cancellable<F: Future>(
     .await
 }
 impl Transport for ReqwestTransport {
+    fn get(
+        &self,
+        url: &Url,
+        protocol: Protocol,
+        credential: Option<&SecretString>,
+        timeout: Duration,
+        max_response_bytes: usize,
+    ) -> Result<HttpResponse, AssistantError> {
+        let mut request = self
+            .client
+            .get(url.clone())
+            .timeout(timeout)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if protocol == Protocol::AnthropicMessages {
+            request = request.header("anthropic-version", "2023-06-01");
+        }
+        if let Some(key) = credential {
+            request = if protocol == Protocol::AnthropicMessages {
+                request.header("x-api-key", key.expose())
+            } else {
+                request.bearer_auth(key.expose())
+            };
+        }
+        let response = request.send().map_err(|_| AssistantError::Transport)?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        response
+            .take((max_response_bytes + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|_| AssistantError::Transport)?;
+        if body.len() > max_response_bytes {
+            return Err(AssistantError::ResponseTooLarge);
+        }
+        Ok(HttpResponse { status, body })
+    }
+
     fn post(
         &self,
         url: &Url,
@@ -254,7 +306,26 @@ impl Transport for ReqwestTransport {
             let mut response = cancellable(request.send(), cancelled)
                 .await?
                 .map_err(|_| AssistantError::Transport)?;
-            match response.status().as_u16() {
+            let status = response.status().as_u16();
+            if protocol == Protocol::ChatGptPlan && !(200..=299).contains(&status) {
+                let mut error_body = Vec::new();
+                while let Some(bytes) = cancellable(response.chunk(), cancelled)
+                    .await?
+                    .map_err(|_| AssistantError::Transport)?
+                {
+                    if error_body.len().saturating_add(bytes.len()) > 64 * 1024 {
+                        break;
+                    }
+                    error_body.extend_from_slice(&bytes);
+                }
+                if serde_json::from_slice::<Value>(&error_body)
+                    .ok()
+                    .is_some_and(|value| plan_usage_limit(&value))
+                {
+                    return Err(AssistantError::PlanUsageLimitReached);
+                }
+            }
+            match status {
                 200..=299 => {}
                 401 => return Err(AssistantError::Unauthorized),
                 403 => return Err(AssistantError::Forbidden),
@@ -308,6 +379,11 @@ impl HttpProvider {
         }
         let mut endpoint =
             Url::parse(&config.base_url).map_err(|_| AssistantError::InvalidConfiguration)?;
+        if config.protocol == Protocol::ChatGptPlan
+            && endpoint.as_str().trim_end_matches('/') != "https://api.openai.com/v1"
+        {
+            return Err(AssistantError::InvalidConfiguration);
+        }
         let local = matches!(
             endpoint.host_str(),
             Some("localhost" | "127.0.0.1" | "[::1]")
@@ -327,7 +403,7 @@ impl HttpProvider {
                 .map_err(|_| AssistantError::InvalidConfiguration)?;
             parts.pop_if_empty();
             match config.protocol {
-                Protocol::OpenAiResponses => {
+                Protocol::OpenAiResponses | Protocol::ChatGptPlan => {
                     parts.push("responses");
                 }
                 Protocol::OpenAiCompatible => {
@@ -351,6 +427,7 @@ impl HttpProvider {
         let mut digest = Sha256::new();
         digest.update(match self.config.protocol {
             Protocol::OpenAiResponses => b"openai-responses\0".as_slice(),
+            Protocol::ChatGptPlan => b"openai-chatgpt-plan\0".as_slice(),
             Protocol::OpenAiCompatible => b"openai-compatible\0".as_slice(),
             Protocol::AnthropicMessages => b"anthropic-messages\0".as_slice(),
         });
@@ -413,13 +490,21 @@ impl HttpProvider {
                 prepared.request.mode,
                 AssistantMode::Ask | AssistantMode::Research
             ),
+            Protocol::ChatGptPlan => true,
             Protocol::AnthropicMessages => prepared.request.mode == AssistantMode::Ask,
             Protocol::OpenAiCompatible => {
                 self.config.compatible_streaming && prepared.request.mode == AssistantMode::Ask
             }
         };
-        if !supported || !prepared.request.tools.is_empty() || !self.transport.supports_streaming()
+        if !supported
+            || (!prepared.request.tools.is_empty() && self.config.protocol != Protocol::ChatGptPlan)
+            || !self.transport.supports_streaming()
         {
+            if self.config.protocol == Protocol::ChatGptPlan {
+                return Err(DispatchFailure::NotSubmitted(
+                    AssistantError::UnsupportedCapability,
+                ));
+            }
             return self.dispatch(prepared, credential, cancelled);
         }
         if cancelled.load(Ordering::Acquire) {
@@ -498,7 +583,15 @@ impl HttpProvider {
                             return Ok(true);
                         }
                         Some("error" | "response.failed" | "response.incomplete") => {
-                            return Err(AssistantError::InvalidResponse);
+                            return Err(
+                                if self.config.protocol == Protocol::ChatGptPlan
+                                    && plan_usage_limit(&value)
+                                {
+                                    AssistantError::PlanUsageLimitReached
+                                } else {
+                                    AssistantError::InvalidResponse
+                                },
+                            );
                         }
                         Some(_) if completed.is_none() => {}
                         _ => return Err(AssistantError::InvalidResponse),
@@ -519,7 +612,7 @@ impl HttpProvider {
             Protocol::OpenAiCompatible => {
                 compatible.finish().map_err(DispatchFailure::Submitted)?
             }
-            Protocol::OpenAiResponses => {
+            Protocol::OpenAiResponses | Protocol::ChatGptPlan => {
                 completed.ok_or(DispatchFailure::Submitted(AssistantError::InvalidResponse))?
             }
         };
@@ -534,6 +627,9 @@ impl HttpProvider {
         credential: &SecretString,
         cancelled: &AtomicBool,
     ) -> Result<AssistantResponse, DispatchFailure> {
+        if self.config.protocol == Protocol::ChatGptPlan {
+            return self.dispatch_with_progress(prepared, credential, cancelled, &mut |_| {});
+        }
         if cancelled.load(Ordering::Acquire) {
             return Err(DispatchFailure::NotSubmitted(AssistantError::Cancelled));
         }
@@ -659,6 +755,17 @@ impl HttpProvider {
     }
 }
 
+fn plan_usage_limit(value: &Value) -> bool {
+    [
+        value.pointer("/error/code"),
+        value.pointer("/response/error/code"),
+        value.get("code"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|code| code.as_str() == Some("subscription_sharing_usage_limit_exceeded"))
+}
+
 impl AssistantProvider for HttpProvider {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
@@ -758,7 +865,7 @@ fn build_body(
         .tools
         .iter()
         .map(|tool| match config.protocol {
-            Protocol::OpenAiResponses => {
+            Protocol::OpenAiResponses | Protocol::ChatGptPlan => {
                 json!({"type":"function", "name":tool.name, "description":tool.description,
             "parameters":tool.parameters, "strict":false})
             }
@@ -769,17 +876,34 @@ fn build_body(
         })
         .collect();
     let body = match config.protocol {
-        Protocol::OpenAiResponses => {
+        Protocol::OpenAiResponses | Protocol::ChatGptPlan => {
+            if config.protocol == Protocol::ChatGptPlan && !tools.is_empty() {
+                messages.push(
+                    json!({"type":"additional_tools", "role":"developer", "tools":tools.clone()}),
+                );
+            }
             let mut body = json!({"model":config.model, "instructions":INSTRUCTIONS, "input":messages,
-                "store":false, "max_output_tokens":request.max_output_tokens});
+                "store":false});
+            if config.protocol == Protocol::OpenAiResponses {
+                body["max_output_tokens"] = json!(request.max_output_tokens);
+            }
             let mut tools = tools;
+            if config.protocol == Protocol::ChatGptPlan {
+                tools.clear();
+            }
             if request.mode == AssistantMode::Research {
                 tools.push(json!({"type":"web_search"}));
                 // Restrict Research to search: other tools cannot satisfy a required tool choice.
                 body["tool_choice"] = json!({"type":"web_search"});
-                body["max_tool_calls"] = json!(1);
+                if config.protocol == Protocol::OpenAiResponses {
+                    body["max_tool_calls"] = json!(1);
+                }
             } else if request.tools.len() == 1 && request.tools[0].name == "create_note" {
-                body["tool_choice"] = json!({"type":"function", "name":"create_note"});
+                body["tool_choice"] = if config.protocol == Protocol::ChatGptPlan {
+                    json!("required")
+                } else {
+                    json!({"type":"function", "name":"create_note"})
+                };
             }
             if !tools.is_empty() {
                 body["tools"] = json!(tools);
@@ -832,7 +956,7 @@ fn parse_response(
     let mut calls = Vec::new();
     let mut searched = false;
     match protocol {
-        Protocol::OpenAiResponses => {
+        Protocol::OpenAiResponses | Protocol::ChatGptPlan => {
             if value.get("status").and_then(Value::as_str) != Some("completed") {
                 return Err(AssistantError::InvalidResponse);
             }
@@ -1194,6 +1318,97 @@ mod tests {
     struct MockStream {
         bytes: Vec<u8>,
         seen: Mutex<Vec<Value>>,
+    }
+
+    #[test]
+    fn chatgpt_plan_requires_streaming_and_omits_api_only_limits() {
+        let terminal = json!({"type":"response.completed", "response":{
+            "status":"completed", "output":[{"type":"message", "content":[
+                {"type":"output_text", "text":"Done.", "annotations":[]}
+            ]}]
+        }});
+        let mock = Arc::new(MockStream {
+            bytes: format!("data: {terminal}\n\n").into_bytes(),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut profile = config(Protocol::ChatGptPlan);
+        profile.base_url = "https://api.openai.com/v1".into();
+        let provider = HttpProvider::new(profile.clone(), mock.clone()).unwrap();
+        let secret = SecretString::new("test-plan-token");
+        let cancelled = AtomicBool::new(false);
+        let input = request(AssistantMode::Check);
+        let prepared = provider.prepare(&input, &secret, &cancelled).unwrap();
+        assert_eq!(
+            provider
+                .dispatch(prepared, &secret, &cancelled)
+                .ok()
+                .unwrap()
+                .text,
+            "Done."
+        );
+        let requests = mock.seen.lock().unwrap();
+        let body = &requests[0];
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(body.get("max_tool_calls").is_none());
+        drop(requests);
+        profile.base_url = "https://other.example/v1".into();
+        assert!(HttpProvider::new(profile, mock).is_err());
+    }
+
+    #[test]
+    fn chatgpt_plan_distinguishes_usage_limit_from_other_errors() {
+        let limited = json!({"type":"response.failed", "response":{"error":{
+            "code":"subscription_sharing_usage_limit_exceeded"
+        }}});
+        let mock = Arc::new(MockStream {
+            bytes: format!("data: {limited}\n\n").into_bytes(),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut profile = config(Protocol::ChatGptPlan);
+        profile.base_url = "https://api.openai.com/v1".into();
+        let provider = HttpProvider::new(profile, mock).unwrap();
+        let secret = SecretString::new("test-plan-token");
+        let cancelled = AtomicBool::new(false);
+        let prepared = provider
+            .prepare(&request(AssistantMode::Ask), &secret, &cancelled)
+            .unwrap();
+        assert!(matches!(
+            provider.dispatch(prepared, &secret, &cancelled),
+            Err(DispatchFailure::Submitted(
+                AssistantError::PlanUsageLimitReached
+            ))
+        ));
+        assert!(plan_usage_limit(
+            &json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}})
+        ));
+        assert!(!plan_usage_limit(
+            &json!({"error":{"code":"subscription_sharing_usage_unavailable"}})
+        ));
+    }
+
+    #[test]
+    fn chatgpt_plan_provides_authorized_note_tool_as_additional_tools() {
+        let mut input = request(AssistantMode::Ask);
+        input.tools.push(ToolDefinition {
+            name: "create_note".into(),
+            description: "Prepare a note".into(),
+            parameters: json!({"type":"object", "properties":{"body":{"type":"string"}}}),
+        });
+        let mut profile = config(Protocol::ChatGptPlan);
+        profile.base_url = "https://api.openai.com/v1".into();
+        let body: Value = serde_json::from_slice(&build_body(&profile, &input).unwrap()).unwrap();
+        assert_eq!(body["tool_choice"], "required");
+        assert_eq!(
+            body["input"].as_array().unwrap().last().unwrap()["type"],
+            "additional_tools"
+        );
+        assert_eq!(
+            body["input"].as_array().unwrap().last().unwrap()["tools"][0]["name"],
+            "create_note"
+        );
+        assert!(body.get("max_output_tokens").is_none());
     }
     impl Transport for MockStream {
         fn post(

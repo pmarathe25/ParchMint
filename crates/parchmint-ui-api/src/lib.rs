@@ -871,7 +871,7 @@ pub struct AssistantWorkflowResult {
     pub edit_proposal_target: Option<AssistantEditProposalTarget>,
 }
 
-/// Private application-data state, never part of a project or its History.
+/// Private project-local conversation state, excluded from project History.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AssistantConversationState {
     pub threads: Vec<AssistantSavedThread>,
@@ -923,6 +923,8 @@ pub struct AssistantSavedThread {
     pub note_proposal: Option<String>,
     pub interrupted_prompts: Vec<String>,
     #[serde(default)]
+    pub interrupted_modes: Vec<AssistantMode>,
+    #[serde(default)]
     pub pinned_context: Vec<String>,
     #[serde(default)]
     pub excluded_context: Vec<String>,
@@ -934,6 +936,8 @@ pub struct AssistantSavedThread {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AssistantSavedTurn {
+    #[serde(default)]
+    pub mode: Option<AssistantMode>,
     pub question: String,
     pub result: AssistantWorkflowResult,
 }
@@ -945,7 +949,7 @@ pub trait AssistantWorkflowPort: Send + Sync {
     fn conversation_snapshot(&self) -> Result<AssistantConversationState, String> {
         Ok(AssistantConversationState::default())
     }
-    /// Enqueues a private application-data snapshot without blocking the UI.
+    /// Enqueues private project-local conversation state without blocking the UI.
     fn queue_conversation(&self, _state: AssistantConversationState) -> Result<(), String> {
         Ok(())
     }
