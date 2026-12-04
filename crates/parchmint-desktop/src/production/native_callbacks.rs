@@ -312,7 +312,7 @@ impl NativeDesktopCallbacks for ProductionUiCallbacks {
         let name = match draft {
             Some(checkpoint) => format!(
                 "{repo_name}-draft-{}",
-                parchmint_domain::encode_stable_id(checkpoint.as_bytes())
+                &parchmint_domain::encode_stable_id(checkpoint.as_bytes())[..12]
             ),
             None => repo_name.to_owned(),
         };
@@ -320,13 +320,13 @@ impl NativeDesktopCallbacks for ProductionUiCallbacks {
         if destination.try_exists().map_err(|e| e.to_string())? {
             return Err("The selected folder already contains this project. Choose another folder or open the existing copy.".into());
         }
-        // Stage on the destination volume. A failed fetch or validation leaves
-        // the chosen folder free of partially materialized writing projects.
+        // Stage on the destination volume for the final rename. Keep this
+        // prefix short to leave room for Git's recovery refs on Windows.
         let staging = tempfile::Builder::new()
-            .prefix(".parchmint-download-")
+            .prefix(".pm")
             .tempdir_in(&parent)
             .map_err(|e| format!("Could not stage the project: {e}"))?;
-        let downloaded = staging.path().join("project");
+        let downloaded = staging.path().join("p");
         remote
             .open_project(&downloaded, draft)
             .map_err(|e| e.to_string())?;

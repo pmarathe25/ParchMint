@@ -304,7 +304,18 @@ impl HistoryRemote {
                 .update_fetchhead(false);
             remote
                 .fetch(&refspecs, Some(&mut options), None)
-                .map_err(|_| transfer_error("fetch project checkpoints"))?;
+                .map_err(|error| {
+                    if error.class() == git2::ErrorClass::Filesystem
+                        && error.message().starts_with("path too long:")
+                    {
+                        sync_error(
+                            "fetch project checkpoints",
+                            "Git's file path limit was reached. Use a shorter project folder path and retry.",
+                        )
+                    } else {
+                        transfer_error("fetch project checkpoints")
+                    }
+                })?;
             for (reference, expected) in &refs {
                 let actual = repository
                     .refname_to_id(&incoming_ref(reference))
