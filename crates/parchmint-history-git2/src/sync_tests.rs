@@ -36,6 +36,12 @@ impl TransferObservation {
 
 // libgit2's local push transport writes the negotiated pack directly into the
 // bare remote. Its progress callback does not always report the byte count.
+// Project paths must have no linked ancestors. On macOS the system temp
+// directory commonly starts with /var, which links to /private/var.
+fn project_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 fn received_pack_bytes(remote: &Path) -> usize {
     fs::read_dir(remote.join("objects/pack"))
         .unwrap()
@@ -271,7 +277,7 @@ fn remote_validation_rejects_out_of_bounds_live_notes_and_preserves_orphans() {
     let server = tempfile::tempdir().unwrap();
     Repository::init_bare(server.path()).unwrap();
     let remote = HistoryRemote::bare(server.path());
-    let devices = tempfile::tempdir().unwrap();
+    let devices = project_tempdir();
     let author_root = devices.path().join("author");
     let author = Device::open(&author_root, true);
     let mut orphaned = fixture(Draft::Base);
@@ -327,7 +333,7 @@ fn stale_empty_observations_cannot_publish_two_unrelated_projects() {
     let server = tempfile::tempdir().unwrap();
     Repository::init_bare(server.path()).unwrap();
     let remote = HistoryRemote::bare(server.path());
-    let devices = tempfile::tempdir().unwrap();
+    let devices = project_tempdir();
     let winner = Device::open(&devices.path().join("winner"), true);
     let contender = Device::open(&devices.path().join("contender"), true);
     let winner_tip = winner.save(
@@ -389,7 +395,7 @@ fn a_chapter_edit_does_not_retransfer_a_shared_binary_in_either_direction() {
     let server = tempfile::tempdir().unwrap();
     Repository::init_bare(server.path()).unwrap();
     let remote = HistoryRemote::bare(server.path());
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = project_tempdir();
     let a = Device::open(&workspace.path().join("a"), true);
     let mut seed = 2026_u32;
     // Incompressible fixture so retransferring the binary is measurable.
@@ -449,7 +455,7 @@ fn a_newer_recovery_branch_supersedes_the_draft_under_review() {
     let server = tempfile::tempdir().unwrap();
     Repository::init_bare(server.path()).unwrap();
     let remote = HistoryRemote::bare(server.path());
-    let devices = tempfile::tempdir().unwrap();
+    let devices = project_tempdir();
     let a = Device::open(&devices.path().join("a"), true);
     let base = a.save(
         &fixture(Draft::Base),
@@ -601,8 +607,8 @@ fn recovery_round_trip(deletion_first: bool, choose_deletion: bool) {
     Repository::init_bare(server.path()).unwrap();
     let remote = HistoryRemote::bare(server.path());
     let (originals, deleted, rewritten, deletion, rewrite) = {
-        let a_dir = tempfile::tempdir().unwrap();
-        let b_dir = tempfile::tempdir().unwrap();
+        let a_dir = project_tempdir();
+        let b_dir = project_tempdir();
         let a = Device::open(&a_dir.path().join("novel"), true);
         let base = a.save(
             &fixture(Draft::Base),
@@ -729,7 +735,7 @@ fn recovery_round_trip(deletion_first: bool, choose_deletion: bool) {
     };
     assert_eq!(main, originals.published);
     assert_eq!(drafts, [originals.draft]);
-    let copies = tempfile::tempdir().unwrap();
+    let copies = project_tempdir();
     for (tip, expected) in [(deleted, &deletion), (rewritten, &rewrite)] {
         let path = copies.path().join(encode_stable_id(tip.as_bytes()));
         assert_eq!(remote.open_project(&path, Some(tip)).unwrap(), tip);

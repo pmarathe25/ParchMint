@@ -62,7 +62,7 @@ fn an_observed_incoming_checkpoint_applies_after_the_remote_goes_offline() {
         }
     }
 
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let paths = ApplicationPaths::new(
         workspace.path().join("config"),
         workspace.path().join("app-data"),
@@ -200,7 +200,7 @@ fn an_observed_incoming_checkpoint_applies_after_the_remote_goes_offline() {
 
 #[test]
 fn typing_after_fetch_starts_blocks_adoption_and_interrupted_ref_update_reopens_exactly() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let peer_path = workspace.path().join("peer");
     let current_path = workspace.path().join("current");
     let restarted_path = workspace.path().join("restart");
