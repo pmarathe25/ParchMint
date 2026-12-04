@@ -2361,8 +2361,12 @@ fn assistant_citation_opens_the_exact_authored_passage() {
     harness.press_key(window, HarnessKey::ArrowUp).unwrap();
     harness.press_key(window, HarnessKey::Enter).unwrap();
     harness
-        .type_into_target(window, HarnessTarget::EditorPrimary, "after")
+        .click_target(window, HarnessTarget::EditorPrimary)
         .unwrap();
+    // A second click at the same point can select text. This scenario appends
+    // to the draft while its scene-break request is still pending.
+    harness.press_key(window, HarnessKey::End).unwrap();
+    harness.type_focused(window, "after").unwrap();
     harness.click_text(window, "[S1] Keeper").unwrap();
     let warning = harness.release_completions(false).unwrap_err();
     assert!(warning.to_string().contains("Breaks weren't added"));
