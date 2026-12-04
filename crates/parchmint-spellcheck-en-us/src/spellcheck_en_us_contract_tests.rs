@@ -294,6 +294,7 @@ fn cancelled_work_never_delivers_a_result() {
         "teh",
     ));
     service.cancel(handle);
+    assert_eq!(harness.queued_request_count(), 0);
     harness.resume_worker();
 
     assert!(

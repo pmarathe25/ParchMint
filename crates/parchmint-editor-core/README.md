@@ -63,3 +63,12 @@ preserving the first paragraph ID and surviving inline marks. Splitting a select
 range removes the selection and creates the paragraph boundary in one undoable
 transaction. Internal hyperlinks use `parchmint://document/<32-digit-document-id>`;
 the same validation applies to editing, canonical loading, and pasted links.
+
+Captured text attachments can be revalidated with `validate_text_attachment`.
+The helper maps their original scalar range through contiguous session revisions,
+rejects text changes inside it, and compares only the mapped passage. Edits before
+the range move it; insertions at either edge remain outside it. Formatting-only
+changes are allowed. A deleted or replaced passage never binds to an identical
+copy elsewhere, even after undo. Callers retain the original session identity;
+closed or reopened sessions require a new capture. Mapping uses binary search
+plus changes since capture, without serializing HTML or joining document text.

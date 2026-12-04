@@ -21,6 +21,7 @@ outside the repository.
 - **Keep the interface consistent:** [Visual language](design-language.md).
 - **Run editor benchmarks:** [Benchmark guide](../plans/implemented/editor-benchmark-guide.md).
 - **Review application performance findings:** [Latency and memory pass](../plans/implemented/application-latency-memory-2026-09-24.md).
+- [Windows project close and memory profile](../plans/implemented/windows-project-close-performance.md) covers native shutdown and GitHub checkpoint validation.
 - **Follow repository instructions:** [AGENTS.md](../AGENTS.md).
 - **Build and publish installers:** [Release packaging](../packaging/README.md).
 

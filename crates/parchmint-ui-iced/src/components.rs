@@ -481,24 +481,45 @@ pub(crate) fn context_action<'a, Message: Clone + 'a>(
     message: Message,
     theme: crate::design_tokens::ParchMintTheme,
 ) -> iced::widget::Button<'a, Message> {
-    let label = label.into();
+    context_action_inner(label.into(), message, theme, true)
+}
+
+/// A context action whose label does not imply an outline/editor shortcut.
+pub(crate) fn context_action_without_shortcut<'a, Message: Clone + 'a>(
+    label: impl Into<String>,
+    message: Message,
+    theme: crate::design_tokens::ParchMintTheme,
+) -> iced::widget::Button<'a, Message> {
+    context_action_inner(label.into(), message, theme, false)
+}
+
+fn context_action_inner<'a, Message: Clone + 'a>(
+    label: String,
+    message: Message,
+    theme: crate::design_tokens::ParchMintTheme,
+    show_shortcut: bool,
+) -> iced::widget::Button<'a, Message> {
     let destructive = label.starts_with("Delete");
-    let shortcut = crate::shortcut_router::label(match label.as_str() {
-        "Undo" => "edit.undo",
-        "Redo" => "edit.redo",
-        "Cut" => "edit.cut",
-        "Copy" => "edit.copy",
-        "Paste" => "edit.paste",
-        "Paste without formatting" => "edit.paste-plain",
-        "Select all" => "edit.select-all",
-        "Rename" => "outline.rename",
-        "Close tab" => "tab.close",
-        "New document" => "outline.document",
-        "New group" => "outline.group",
-        "Add note" => "format.comment",
-        "Delete" => "outline.delete",
-        _ => "",
-    });
+    let shortcut = if show_shortcut {
+        crate::shortcut_router::label(match label.as_str() {
+            "Undo" => "edit.undo",
+            "Redo" => "edit.redo",
+            "Cut" => "edit.cut",
+            "Copy" => "edit.copy",
+            "Paste" => "edit.paste",
+            "Paste without formatting" => "edit.paste-plain",
+            "Select all" => "edit.select-all",
+            "Rename" => "outline.rename",
+            "Close tab" => "tab.close",
+            "New document" => "outline.document",
+            "New group" => "outline.group",
+            "Add note" => "format.comment",
+            "Delete" => "outline.delete",
+            _ => "",
+        })
+    } else {
+        String::new()
+    };
     let symbol = match label.as_str() {
         "Rename" => Some(crate::icons::Icon::Rename),
         "Move to other pane" => Some(crate::icons::Icon::Move),

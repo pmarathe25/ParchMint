@@ -2,6 +2,155 @@ use super::*;
 use crate::document_engine::SemanticBlockData;
 
 #[test]
+fn text_attachment_tracks_boundary_edits_without_following_live_selection() {
+    let mut session = EditorCoreSession::open(load("<p>before amber beacon after</p>")).unwrap();
+    session.attach_view(view(1)).unwrap();
+    let captured = selection(7, 19);
+    for (observed, at, text) in [
+        (0, 0, "new "),
+        (1, 11, "prefix "),
+        (2, 30, " suffix"),
+        (3, 43, "!"),
+    ] {
+        session
+            .execute(
+                origin(view(1)),
+                command(
+                    observed,
+                    EditorCommandKind::InsertText {
+                        at: position(at),
+                        text: text.into(),
+                    },
+                ),
+            )
+            .unwrap();
+    }
+    session
+        .execute(
+            origin(view(1)),
+            command(
+                4,
+                EditorCommandKind::SetSelection {
+                    selection: selection(0, 3),
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        session.validate_text_attachment(revision(0), captured, "amber beacon"),
+        Ok((revision(4), selection(18, 30)))
+    );
+    assert_eq!(session.selection(view(1)).unwrap(), selection(0, 3));
+    // Refreshing the capture after a successful validation is also safe.
+    assert_eq!(
+        session.validate_text_attachment(revision(4), selection(18, 30), "amber beacon"),
+        Ok((revision(4), selection(18, 30)))
+    );
+}
+
+#[test]
+fn text_attachment_rejects_edited_passages_even_when_duplicate_text_survives() {
+    for edit in [
+        EditorCommandKind::InsertText {
+            at: position(2),
+            text: "x".into(),
+        },
+        EditorCommandKind::DeleteRange {
+            range: selection(0, 13),
+        },
+        EditorCommandKind::ReplaceRange {
+            range: selection(0, 12),
+            text: "amber beacon".into(),
+        },
+    ] {
+        let mut session =
+            EditorCoreSession::open(load("<p>amber beacon amber beacon</p>")).unwrap();
+        session.attach_view(view(1)).unwrap();
+        session.execute(origin(view(1)), command(0, edit)).unwrap();
+        assert!(
+            session
+                .validate_text_attachment(revision(0), selection(0, 12), "amber beacon")
+                .is_err()
+        );
+        session
+            .execute(origin(view(1)), command(1, EditorCommandKind::Undo))
+            .unwrap();
+        assert!(
+            session
+                .validate_text_attachment(revision(0), selection(0, 12), "amber beacon")
+                .is_err(),
+            "undo must not silently replace an invalidated passage identity"
+        );
+    }
+}
+
+#[test]
+fn text_attachment_accepts_formatting_and_unicode_but_rejects_missing_history() {
+    let mut session = EditorCoreSession::open(load("<p>é🦉 light</p>")).unwrap();
+    session.attach_view(view(1)).unwrap();
+    session
+        .execute(
+            origin(view(1)),
+            command(
+                0,
+                EditorCommandKind::SetInlineFont {
+                    range: selection(0, 2),
+                    font: InlineFont::Size(Some(24)),
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        session.validate_text_attachment(revision(0), selection(0, 2), "é🦉"),
+        Ok((revision(1), selection(0, 2)))
+    );
+    assert!(
+        session
+            .validate_text_attachment(revision(0), selection(0, 2), "éx")
+            .is_err()
+    );
+    assert!(
+        session
+            .validate_text_attachment(revision(0), selection(0, 1), "é🦉")
+            .is_err()
+    );
+    assert!(
+        session
+            .validate_text_attachment(revision(2), selection(0, 2), "é🦉")
+            .is_err()
+    );
+    let mut reopened = load("<p>é🦉 light</p>");
+    reopened.revision = revision(10);
+    let reopened = EditorCoreSession::open(reopened).unwrap();
+    assert!(
+        reopened
+            .validate_text_attachment(revision(0), selection(0, 2), "é🦉")
+            .is_err()
+    );
+}
+
+#[test]
+fn text_attachment_preserves_identity_when_an_earlier_duplicate_is_deleted() {
+    let mut session = EditorCoreSession::open(load("<p>amber beacon amber beacon</p>")).unwrap();
+    session.attach_view(view(1)).unwrap();
+    session
+        .execute(
+            origin(view(1)),
+            command(
+                0,
+                EditorCommandKind::DeleteRange {
+                    range: selection(0, 13),
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        session.validate_text_attachment(revision(0), selection(13, 25), "amber beacon"),
+        Ok((revision(1), selection(0, 12)))
+    );
+}
+
+#[test]
 fn inline_fonts_replace_only_the_selected_property_and_round_trip_with_undo() {
     let original = "<p><strong>éabcd</strong></p><p>second</p>";
     let mut session = EditorCoreSession::open(load(original)).unwrap();

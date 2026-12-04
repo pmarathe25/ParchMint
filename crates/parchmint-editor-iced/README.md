@@ -85,3 +85,8 @@ selection actions and toolbar state. These come from the retained layout for tha
 pane, so the UI does not build a separate selection or paragraph model.
 The host can also reveal a document position using the layout's height index;
 this changes the view's scroll position without changing the selection.
+
+`validate_text_attachment` revalidates a captured revision, scalar range, and
+expected text in its original shared session. It returns the current revision and
+mapped range without consulting or changing the live view selection. Closed
+sessions fail; the shell must not substitute a reopened session for the capture.

@@ -274,6 +274,29 @@ impl PositionMapping {
         }
     }
 
+    /// Maps the identity of an unchanged nonempty text range. Boundary
+    /// insertions stay outside it; changes through its interior invalidate it.
+    pub(super) fn map_unchanged_range(
+        self,
+        start: usize,
+        end: usize,
+    ) -> Result<(usize, usize), EngineError> {
+        if start >= end
+            || self.overlaps((start, end - start))
+            || (self.inserted > 0 && self.at > start && self.at < end)
+        {
+            return Err(EngineError::InvalidEdit);
+        }
+        let mapped_start = if self.removed == 0 && self.at == start {
+            start
+                .checked_add(self.inserted)
+                .ok_or(EngineError::InvalidEdit)?
+        } else {
+            self.map(start)?
+        };
+        Ok((mapped_start, self.map(end)?))
+    }
+
     pub(super) fn overlaps(self, range: (usize, usize)) -> bool {
         if self.removed == 0 {
             return false;
@@ -449,13 +472,14 @@ impl DocumentEngine for PrivateTextEngine {
     fn apply(&mut self, edit: EngineEdit) -> Result<EngineChange, EngineError> {
         let document = self.document.as_mut().ok_or(EngineError::InvalidSnapshot)?;
         let (block_index, local_start) = locate_position(&document.blocks, edit.at, true)?;
-        let removed_end = edit
-            .at
+        let removed_end = local_start
             .checked_add(edit.removed)
             .ok_or(EngineError::InvalidEdit)?;
         // Positions at a paragraph's end belong to that paragraph; the next
         // paragraph starts one scalar later, after the paragraph separator.
-        let (end_block, local_end) = locate_position(&document.blocks, removed_end, true)?;
+        let (end_offset, local_end) =
+            locate_position(&document.blocks[block_index..], removed_end, true)?;
+        let end_block = block_index + end_offset;
         if document.blocks[block_index..=end_block]
             .iter()
             .any(|block| is_atomic(block.kind))
@@ -466,9 +490,26 @@ impl DocumentEngine for PrivateTextEngine {
         let changed_block = document.blocks[block_index].id;
         if block_index == end_block {
             let block = &mut document.blocks[block_index];
-            let (byte_start, byte_end) = scalar_range_to_bytes(&block.text, local_start, local_end)
-                .ok_or(EngineError::InvalidEdit)?;
-            Arc::make_mut(&mut block.text).replace_range(byte_start..byte_end, &edit.inserted);
+            let (byte_start, byte_end) = if block.summary().scalars == block.text.len() {
+                (local_start, local_end)
+            } else {
+                scalar_range_to_bytes(&block.text, local_start, local_end)
+                    .ok_or(EngineError::InvalidEdit)?
+            };
+            let text = &mut block.text;
+            if let Some(unique) = Arc::get_mut(text) {
+                unique.replace_range(byte_start..byte_end, &edit.inserted);
+            } else {
+                // Undo retains the original. Build the final buffer once, without
+                // cloning the old paragraph and then growing that copy on insert.
+                let mut updated = String::with_capacity(
+                    text.len() - (byte_end - byte_start) + edit.inserted.len(),
+                );
+                updated.push_str(&text[..byte_start]);
+                updated.push_str(&edit.inserted);
+                updated.push_str(&text[byte_end..]);
+                *text = Arc::new(updated);
+            }
             update_marks_for_edit(block.marks_mut(), local_start, local_end, inserted_len);
         } else {
             let first = &document.blocks[block_index];
@@ -497,7 +538,7 @@ impl DocumentEngine for PrivateTextEngine {
             mapping: PositionMapping {
                 at: edit.at,
                 removed: edit.removed,
-                inserted: edit.inserted.chars().count(),
+                inserted: inserted_len,
             },
             changed_blocks: vec![changed_block],
         })
@@ -520,26 +561,15 @@ impl DocumentEngine for PrivateTextEngine {
         let document = self.document.as_mut().ok_or(EngineError::InvalidSnapshot)?;
         let (block_index, local_start) = locate_position(&document.blocks, at, true)?;
         let block = &mut document.blocks[block_index];
-        let existing = block
-            .marks
-            .iter()
-            .map(|mark| mark.mark.clone())
-            .collect::<Vec<_>>();
-        for mark in existing {
-            remove_mark(
-                block.marks_mut(),
-                local_start,
-                local_start + inserted_len,
-                &mark,
-            );
-        }
-        for mark in marks {
-            add_mark(
-                block.marks_mut(),
-                local_start + mark.start,
-                local_start + mark.end,
-                mark.mark,
-            );
+        let current = block.marks_mut();
+        remove_marks_where(current, local_start, local_start + inserted_len, |_| true);
+        if !marks.is_empty() {
+            current.extend(marks.into_iter().map(|mark| EngineMark {
+                start: local_start + mark.start,
+                end: local_start + mark.end,
+                mark: mark.mark,
+            }));
+            normalize_marks(current);
         }
         Ok(change)
     }
@@ -1318,18 +1348,14 @@ fn remove_marks_where(
 
 fn normalize_marks(marks: &mut Vec<EngineMark>) {
     marks.sort_by(|a, b| (&a.mark, a.start, a.end).cmp(&(&b.mark, b.start, b.end)));
-    let mut normalized: Vec<EngineMark> = Vec::new();
-    for mark in marks.drain(..) {
-        if let Some(previous) = normalized.last_mut()
-            && previous.mark == mark.mark
-            && mark.start <= previous.end
-        {
+    marks.dedup_by(|mark, previous| {
+        if previous.mark == mark.mark && mark.start <= previous.end {
             previous.end = previous.end.max(mark.end);
+            true
         } else {
-            normalized.push(mark);
+            false
         }
-    }
-    *marks = normalized;
+    });
 }
 
 fn scalar_to_byte(text: &str, scalar: usize) -> Option<usize> {

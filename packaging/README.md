@@ -42,15 +42,54 @@ existing release only when it targets the same commit and contains every
 expected installer and SHA-256 file; an incomplete or inconsistent release
 fails validation.
 
-The publish job uses `GITHUB_TOKEN` with `contents: write`. macOS packages receive
-an ad hoc signature for bundle integrity. This does not establish publisher trust
-with Gatekeeper; first launch requires approval in macOS Privacy & Security.
-To enable Developer ID signing and notarization for tagged releases, configure these Actions
+The publish job uses `GITHUB_TOKEN` with `contents: write`. Tagged releases require
+Developer ID signing and notarization. Configure these Actions
 secrets: `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`,
 `MACOS_SIGNING_IDENTITY`, `MACOS_APPLE_ID`, `MACOS_APP_PASSWORD` (an app-specific
 password), and `MACOS_TEAM_ID`. CI imports the certificate into a temporary
-keychain and removes it after packaging. No credentials selects ad hoc signing;
-an incomplete configuration stops publication.
+keychain and removes it after packaging. Missing or incomplete credentials stop publication.
+Non-tag builds retain ad hoc signatures for development.
+
+Windows tagged releases require `WINDOWS_CERTIFICATE_PFX_BASE64` and
+`WINDOWS_CERTIFICATE_PASSWORD` Actions secrets containing a publicly trusted
+code-signing certificate and its private key, when the certificate provider permits
+PFX export. CI imports it into the runner's current-user certificate store, signs
+and verifies the executable and MSI with SHA-256 and an RFC 3161 timestamp, then
+removes the certificate. Hardware-backed or cloud certificates need a compatible
+provider-specific signing integration instead. Signed builds can still encounter
+SmartScreen reputation checks.
+
+APT authenticates repository metadata, not individual DEB signatures. After a
+GitHub release is published, CI builds a signed APT repository containing the
+latest Linux package and deploys it to GitHub Pages. The APT job rejects a rerun
+for an older release. It is a separate deployment: an APT failure does not undo
+an already published GitHub release; rerun the tagged CI workflow after fixing it.
+
+### Configure the APT repository
+
+1. In repository **Settings → Pages → Build and deployment**, select **GitHub
+   Actions** as the source. Allow version tags to deploy to the `github-pages`
+   environment if deployment restrictions are configured.
+2. On a trusted machine with GnuPG, create a dedicated signing key with
+   `gpg --full-generate-key`. Choose RSA, at least 3072 bits, a passphrase, and
+   an appropriate expiry. Keep a secure backup of the private key and passphrase.
+3. Run `gpg --list-secret-keys --keyid-format long` and record the full primary
+   fingerprint. Verify and publish this fingerprint independently of GitHub
+   Pages so users can authenticate the public key before trusting it.
+4. In **Settings → Secrets and variables → Actions**, add repository secrets
+   `APT_SIGNING_KEY` (the ASCII-armored private key, including its signing
+   subkey if used) and `APT_SIGNING_PASSPHRASE`. Set repository variable
+   `APT_SIGNING_FINGERPRINT` to the full 40-character primary fingerprint,
+   without spaces. For example, with GitHub CLI authenticated to this repository,
+   `gpg --armor --export-secret-keys FINGERPRINT | gh secret set APT_SIGNING_KEY`
+   sends the key directly to GitHub. Set the passphrase with
+   `gh secret set APT_SIGNING_PASSPHRASE` and enter it at the prompt. Do not put
+   either secret in source control or chat.
+5. After the signing credentials for all three platforms are configured, publish
+   a tagged release. The APT job verifies both metadata signatures before Pages
+   deployment. The archive contains only the latest release; updates replace the
+   previous package. Key rotation requires communicating and installing a new
+   trusted key before changing this configuration.
 
 For a local notarized distribution build,
 set `PARCHMINT_MACOS_SIGNING_IDENTITY` to your installed Developer ID identity,
@@ -133,4 +172,4 @@ directory, and ejects the image. It verifies the installed signature, architectu
 system-only dependencies, resources, and version, then captures the native editor
 in both themes and Overview. The dark editor launch uses LaunchServices, as Finder
 does. These captures are retained as Actions artifacts. This verifies the installed
-application; an ad hoc signature still requires the user's Gatekeeper approval.
+application; development builds with an ad hoc signature still require the user's Gatekeeper approval.

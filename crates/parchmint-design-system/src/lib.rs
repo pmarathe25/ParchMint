@@ -16,6 +16,28 @@ pub fn production_token(name: &str) -> Option<&'static DesignToken> {
 /// appearance-specific assets.
 pub fn production_icon_svg(name: &str) -> Option<&'static str> {
     match name {
+        "assistant-conversations" => Some(EDITOR_COMMENT_ICON_SVG),
+        "add-note" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 21H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h9l4 4v5M14 3v4h4M8 10h6M8 14h3M8 18h3M19 15v6M16 18h6"/></svg>"#,
+        ),
+        "more" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>"#,
+        ),
+        "add" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>"#,
+        ),
+        "refresh" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5M20 10a8 8 0 1 0-1 7"/></svg>"#,
+        ),
+        "copy" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="7.5" width="11.5" height="13" rx="2"/><path d="M15.5 3.5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2"/></svg>"#,
+        ),
+        "assistant-send" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>"#,
+        ),
+        "assistant-stop" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>"#,
+        ),
         "format-align-left" => Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 4h18M3 8h11M3 12h18M3 16h11M3 20h18"/></svg>"#,
         ),
@@ -62,6 +84,14 @@ pub fn production_icon_svg(name: &str) -> Option<&'static str> {
 
 /// Semantic names for the checked-in product vector catalog.
 pub const PRODUCTION_ICON_NAMES: &[&str] = &[
+    "assistant-conversations",
+    "add-note",
+    "more",
+    "add",
+    "refresh",
+    "copy",
+    "assistant-send",
+    "assistant-stop",
     "launcher-project",
     "launcher-last-opened",
     "workspace-project",

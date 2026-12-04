@@ -4,10 +4,19 @@ use std::{collections::HashMap, sync::Mutex};
 
 use parchmint_platform_api::{CredentialSecret, CredentialStore, PlatformError};
 
-#[derive(Default)]
 pub(crate) struct NativeCredentialStore {
+    service: &'static str,
     // In particular, Windows Credential Manager does not serialize writes.
     operations: Mutex<()>,
+}
+
+impl NativeCredentialStore {
+    pub(crate) fn new(service: &'static str) -> Self {
+        Self {
+            service,
+            operations: Mutex::new(()),
+        }
+    }
 }
 
 /// Explicitly selected, process-lifetime fallback when the OS store is unavailable.
@@ -42,7 +51,7 @@ impl CredentialStore for SessionCredentialStore {
     }
 }
 
-fn entry(profile_id: &str) -> Result<keyring::Entry, PlatformError> {
+fn entry(service: &str, profile_id: &str) -> Result<keyring::Entry, PlatformError> {
     if profile_id.is_empty()
         || profile_id.len() > 128
         || !profile_id
@@ -51,8 +60,7 @@ fn entry(profile_id: &str) -> Result<keyring::Entry, PlatformError> {
     {
         return Err(failure("access credential"));
     }
-    keyring::Entry::new("ParchMint AI assistant", profile_id)
-        .map_err(|_| failure("access credential"))
+    keyring::Entry::new(service, profile_id).map_err(|_| failure("access credential"))
 }
 
 fn failure(operation: &'static str) -> PlatformError {
@@ -68,7 +76,7 @@ impl CredentialStore for NativeCredentialStore {
             .operations
             .lock()
             .map_err(|_| failure("read credential"))?;
-        match entry(profile_id)?.get_password() {
+        match entry(self.service, profile_id)?.get_password() {
             Ok(value) => Ok(Some(CredentialSecret::new(value))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err(failure("read credential")),
@@ -80,7 +88,7 @@ impl CredentialStore for NativeCredentialStore {
             .operations
             .lock()
             .map_err(|_| failure("write credential"))?;
-        entry(profile_id)?
+        entry(self.service, profile_id)?
             .set_password(secret.expose())
             .map_err(|_| failure("write credential"))
     }
@@ -90,7 +98,7 @@ impl CredentialStore for NativeCredentialStore {
             .operations
             .lock()
             .map_err(|_| failure("delete credential"))?;
-        match entry(profile_id)?.delete_credential() {
+        match entry(self.service, profile_id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err(failure("delete credential")),
         }
@@ -128,6 +136,6 @@ mod tests {
             format!("{:?}", CredentialSecret::new("secret")),
             "[REDACTED]"
         );
-        assert!(entry("bad/profile").is_err());
+        assert!(entry("ParchMint test", "bad/profile").is_err());
     }
 }

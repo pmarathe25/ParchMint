@@ -354,6 +354,23 @@ impl EditorPersistenceCoordinator {
         projection: &CanonicalProjection,
         request: SaveRequest,
     ) -> Result<SaveTicket, EditorPersistenceError> {
+        self.submit_save_inner(Some(projection), request)
+    }
+
+    /// A structural checkpoint can save the project manifest without a live
+    /// editor session. Its open-document revision vector must be empty.
+    pub(crate) fn submit_project_only_save(
+        &self,
+        request: SaveRequest,
+    ) -> Result<SaveTicket, EditorPersistenceError> {
+        self.submit_save_inner(None, request)
+    }
+
+    fn submit_save_inner(
+        &self,
+        projection: Option<&CanonicalProjection>,
+        request: SaveRequest,
+    ) -> Result<SaveTicket, EditorPersistenceError> {
         let ticket = {
             let mut queue = self
                 .queue
@@ -375,14 +392,17 @@ impl EditorPersistenceCoordinator {
                     }
                     queue.coalesced += 1;
                 }
-                if request
-                    .revisions
-                    .open_documents
-                    .get(&projection.document_id())
-                    != Some(&parchmint_recovery_api::DocumentRevision::from(
-                        projection.revision().value(),
-                    ))
-                {
+                let open_documents = &request.revisions.open_documents;
+                let matches = match projection {
+                    Some(projection) => {
+                        open_documents.get(&projection.document_id())
+                            == Some(&parchmint_recovery_api::DocumentRevision::from(
+                                projection.revision().value(),
+                            ))
+                    }
+                    None => open_documents.is_empty(),
+                };
+                if !matches {
                     return Err(EditorPersistenceError::RevisionMismatch);
                 }
                 let Some(save) = self.save.as_ref() else {
@@ -452,6 +472,24 @@ impl EditorPersistenceCoordinator {
             .revisions
             .project_revision
             .max(base.revisions.project_revision);
+        Ok(())
+    }
+
+    pub(crate) fn reset_synced_frontier(
+        &self,
+        base: &RecoveryBaseSnapshot,
+    ) -> Result<(), EditorPersistenceError> {
+        let mut frontier = self
+            .frontier
+            .lock()
+            .map_err(|_| EditorPersistenceError::StateUnavailable)?;
+        frontier.revisions = base.revisions.clone();
+        frontier.hashes = base.hashes.clone();
+        let mut status = self
+            .status
+            .lock()
+            .map_err(|_| EditorPersistenceError::StateUnavailable)?;
+        *status = EditorPersistenceStatus::default();
         Ok(())
     }
 

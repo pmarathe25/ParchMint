@@ -6,6 +6,30 @@ use std::{
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
+pub fn symlink_privilege_missing(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(1314) || error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+// Junctions exercise directory reparse checks on Windows accounts that cannot
+// create symbolic links. Pass paths as data, including spaces and quotes.
+#[cfg(windows)]
+pub fn junction(original: &Path, link: &Path) -> std::io::Result<()> {
+    let result = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ItemType Junction -Path $env:PM_TEST_LINK -Target $env:PM_TEST_TARGET -ErrorAction Stop | Out-Null"])
+        .env("PM_TEST_LINK", link)
+        .env("PM_TEST_TARGET", original)
+        .output()?;
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        ))
+    }
+}
+
 pub struct TestDir(PathBuf);
 
 impl TestDir {

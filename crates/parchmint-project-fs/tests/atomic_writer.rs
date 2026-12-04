@@ -87,7 +87,7 @@ fn assert_complete_old_or_new(root: &Path) {
     );
 }
 
-fn interrupt_and_reconcile(fault: ReplaceFault) {
+fn interrupt_and_reconcile(fault: ReplaceFault, damage_staged_file: bool) {
     let parent = TestDir::new("reconcile");
     let project_path = parent.join("novel");
     let files = NativeProjectFileSystem::new();
@@ -111,6 +111,15 @@ fn interrupt_and_reconcile(fault: ReplaceFault) {
     drop(writer);
     drop(lease);
 
+    if damage_staged_file {
+        let staged_file = fs::read_dir(&project_path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "tmp"))
+            .expect("an interrupted write retains a staged file");
+        fs::write(staged_file, b"incomplete write").unwrap();
+    }
+
     let (root, lease) = files
         .acquire(UntrustedProjectPath::new(project_path.clone()))
         .expect("project should reopen after the interrupted writer exits");
@@ -126,6 +135,12 @@ fn interrupt_and_reconcile(fault: ReplaceFault) {
             .is_reconciled()
     );
     assert_complete_old_or_new(&project_path);
+    if damage_staged_file {
+        assert_eq!(
+            fs::read(project_path.join("project.toml")).unwrap(),
+            b"old manifest"
+        );
+    }
     assert!(
         files
             .transaction_records(&root)
@@ -138,12 +153,17 @@ fn interrupt_and_reconcile(fault: ReplaceFault) {
 
 #[test]
 fn failure_before_replacement_reopens_to_a_complete_generation() {
-    interrupt_and_reconcile(ReplaceFault::BeforeFirstReplace);
+    interrupt_and_reconcile(ReplaceFault::BeforeFirstReplace, false);
 }
 
 #[test]
 fn failure_after_a_partial_replacement_reopens_to_a_complete_generation() {
-    interrupt_and_reconcile(ReplaceFault::AfterFirstReplace);
+    interrupt_and_reconcile(ReplaceFault::AfterFirstReplace, false);
+}
+
+#[test]
+fn a_damaged_staged_file_restores_the_whole_previous_generation() {
+    interrupt_and_reconcile(ReplaceFault::AfterFirstReplace, true);
 }
 
 #[test]
@@ -400,13 +420,7 @@ fn target_identity_is_rechecked_immediately_before_replacement() {
         project_path.join("original-manuscript"),
     )
     .expect("original directory should move aside");
-    if let Err(error) = symlink_dir(&outside, &project_path.join("manuscript")) {
-        if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
-            drop(lease);
-            return;
-        }
-        panic!("test symlink should be created: {error}");
-    }
+    symlink_dir(&outside, &project_path.join("manuscript")).expect("link the test directory");
 
     assert!(matches!(
         writer.commit(staged),
@@ -463,5 +477,8 @@ fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(original, link)
+    match std::os::windows::fs::symlink_dir(original, link) {
+        Err(error) if common::symlink_privilege_missing(&error) => common::junction(original, link),
+        result => result,
+    }
 }

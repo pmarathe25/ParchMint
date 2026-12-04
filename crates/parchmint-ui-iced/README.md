@@ -13,7 +13,9 @@ lifecycle callbacks use ParchMint values; Iced events and window IDs stay intern
 `interaction-harness` exposes `NativeDesktopHarness` for headless input;
 `visual-verification` enables deterministic `capture_visual` PNGs. Normal desktop
 builds enable neither feature. The desktop selects Iced's GPU renderer when
-available and keeps `tiny-skia` as a fallback. Headless drivers select
+available and keeps `tiny-skia` as a fallback. On Windows, the GPU renderer
+requests low-latency presentation for writing. Set `ICED_PRESENT_MODE=vsync`
+to use synchronized presentation if tearing is visible. Headless drivers select
 `tiny-skia` for deterministic captures.
 
 ## Source map
@@ -36,6 +38,16 @@ Export and restore use desktop-supplied workflow ports. Services with their own
 workers retain their own queue limits.
 
 ## Drafts and delayed results
+
+Assistant typing defers full-history snapshots until 300 ms of quiet, with a
+two-second maximum during continuous typing. The existing deadline subscription
+stops waking once the draft is queued. Send, conversation changes, and close queue
+the current draft immediately; failed queueing keeps the draft and exposes Retry.
+
+AI Settings exposes the full Ask and Research system prompts in a collapsible
+editor. Edits and Restore default remain staged until Save, and changing modes
+preserves both drafts. The editor is allocated only while expanded. Oversized
+prompts remain editable with an explicit 32 KiB validation error.
 
 New Explorer and Overview items stay as local name placeholders until Enter.
 Escape removes the placeholder without a project mutation. Confirming submits
@@ -105,7 +117,53 @@ placement.
 Explorer keeps its rows stationary and marks the destination. Window-wide release
 commits; cancellation discards the preview.
 Explorer document drops open in the editor tab strip. The right sidebar shares
-the existing Notes surface with the Ask, Check, and Research assistant modes.
+the existing Notes surface with the Ask and Research assistant modes. The mode
+selector lives in the composer footer beside the model picker. Ask has no write
+tools. Research offers reviewed saves and bounded passage replacements only in
+Research documents; applying an edit rechecks the active mode, current section,
+mounted document, revision, original text, and formatting.
+
+The speech-bubbles button opens a full Conversations view. Search matches titles and
+previews; row menus rename or delete a chat by its stable ID without changing
+the active chat. Drafts, context restrictions, and pending workers stay with
+their conversation. Automatic titles are derived locally from the first question
+and can be refined by the first completed answer; manual names are preserved.
+Titles persist with conversation history, while search and menu state are local
+presentation state.
+New chat reuses an unnamed, empty conversation. Rename and delete use the shared
+context-action rows; only one conversation can be in action review at a time.
+Prompt recall keeps a bounded per-chat submission history and restores the
+unfinished draft. Unmodified Up at the absolute start and Down at the absolute
+end avoid taking over multiline navigation; reference completions win first.
+Rendered responses support cross-paragraph text selection and normal Copy.
+The transcript initially mounts the latest 20 replies. Deliberate upward scrolling
+near the beginning reveals 20 more; opening, resizing, and redraws do not expand
+it. Expansion is local presentation state. Each mounted reply owns one cached
+parsed/widget revision and text layout; unchanged workspace updates reuse it.
+The desktop still reads the bounded conversation JSON file in full, so this is
+lazy rendering rather than paginated storage.
+Transcript items use stable turn keys so prepending pages and advancing the
+recent-reply window preserve cached responses and text selection. The scroller
+reports only transitions away from or back to the latest reply. Its local widget
+operation preserves older reading positions as output grows, and explicit send
+or Jump to latest requests reset scroll without recreating response trees.
+Editor selection attachments capture revision-bound passages without replacing
+the composer text or its other references.
+
+Research retains the conversation while an editable note review is open. Draft
+notes requests synthesis of the discussion; per-answer saves can review any
+answer in Research mode. Only one import draft is active per chat, and pending
+or uncertain saves cannot be replaced by a new source import.
+
+Settings and chat share a searchable model picker with explicit context.
+Settings stages a draft selection until Save; chat displays and changes the saved
+model immediately while preserving any unfinished Settings draft. A picker
+displays only a catalog matching its profile; discovery completions retain their
+originating settings or chat context. Catalogs are cached by connection identity
+with a five-minute TTL, in-flight request deduplication, retry backoff, and stale
+choices retained during refresh. Settings and chat share the cache; late results
+are generation checked. Credential labels distinguish saved keys
+from keys held only for the current session without displaying the secret.
 
 Spelling requests contain at most 4,096 scalars around a view's caret, including
 large paragraphs. Cancellation is silent; service errors preserve their cause.
@@ -115,8 +173,10 @@ rendered controls and delayed completion delivery.
 ## Motion
 
 One deadline subscription handles pending spelling, Inspector edits,
-notifications, autosave, and recovery. Clean windows have no polling timer;
-unchanged recovery projections are skipped. Workspace layout stays in memory until
+notifications, autosave, and recovery. Connected GitHub windows check sync
+status separately to reflect background operations and apply incoming saves
+when the editor is clean. Unchanged recovery projections are skipped.
+Workspace layout stays in memory until
 explicit Save, a completed content save, or close. Animations schedule their own frames.
 
 `motion.rs` provides interruptible pane resizing, disclosures, card/tab reflow,

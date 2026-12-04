@@ -42,6 +42,27 @@ See [lib.rs](src/lib.rs).
 This crate owns HTML, TOML, CSS, and text parsing, sanitization, validation,
 encoding, and hashing.
 
+## Three-way project comparison
+
+`ProjectFormatCodec::plan_merge` accepts the canonical resources of a common
+ancestor and two checkpoints from the same structured project. Callers establish
+project identity and ancestry before calling the codec. The planner compares
+authored values by stable IDs and regenerates paths and persistence summaries.
+Competing chapter edits are reviewed with their annotations. A text edit can
+combine with changed notes when the carried anchors still match a unique range
+and context. Ambiguous order, deletion versus editing, and competing research
+originals also produce review choices.
+
+`ProjectMergePlan::resolve` validates choices and re-encodes the complete
+result. Plain-paragraph chapters without annotations also support edited
+combined text. A resume flow should compare each persisted conflict key and
+input fingerprint to the current review before reusing its choice. The caller
+owns checkpoint storage, transferring originals, and applying the result
+through the project save transaction.
+
+`CanonicalAnnotations::validate_ranges_in` verifies live note ranges against
+the chapter when its canonical markup maps directly to editor offsets.
+
 ## Encoding rules
 
 - Text uses UTF-8 and LF. Record, attribute, whitespace, escaping, ID, and

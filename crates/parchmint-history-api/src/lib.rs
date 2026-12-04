@@ -40,6 +40,14 @@ pub enum CheckpointCategory {
     StructuralChange,
     NamedSnapshot,
     Restoration,
+    Combined,
+}
+
+/// The published tip and the independent draft that a resolution preserves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointOriginals {
+    pub published: CheckpointId,
+    pub draft: CheckpointId,
 }
 
 /// A non-empty name supplied for a [`CheckpointCategory::NamedSnapshot`].
@@ -410,6 +418,25 @@ pub trait HistoryStore: Send + Sync {
         })
     }
     fn checkpoint(&self, input: CheckpointInput) -> Result<CheckpointId, HistoryError>;
+    /// Records a resolution with both originals, including when its resources
+    /// match one original. The current tip must be one of the two originals.
+    fn checkpoint_combined(
+        &self,
+        _input: CheckpointInput,
+        _originals: CheckpointOriginals,
+    ) -> Result<CheckpointId, HistoryError> {
+        Err(HistoryError::InvalidInput {
+            field: "combined checkpoint",
+            reason: "is not supported by this History provider",
+        })
+    }
+    /// Returns both exact originals in publication order for a resolution.
+    fn originals(
+        &self,
+        _checkpoint: CheckpointId,
+    ) -> Result<Option<CheckpointOriginals>, HistoryError> {
+        Ok(None)
+    }
     fn list(&self, query: HistoryPageQuery) -> Result<HistoryPage, HistoryError>;
     fn preview(&self, checkpoint: CheckpointId) -> Result<SnapshotPreview, HistoryError>;
     /// Lists checkpoint resources for a focused document comparison. Providers

@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{LaunchRequest, StartupError};
 
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+const START_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// A failure while assembling or driving the complete-application harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +58,7 @@ impl From<StartupError> for InteractionHarnessError {
 
 enum HarnessAction {
     HasWindow(HarnessWindow),
+    ProbeGitHub(HarnessWindow),
     ClickText(HarnessWindow, String),
     ClickTarget(HarnessWindow, HarnessTarget),
     ClickTargetOffset(HarnessWindow, HarnessTarget, (f32, f32)),
@@ -224,6 +225,7 @@ fn execute_action(
         HarnessAction::HasWindow(window) => {
             return Ok(HarnessValue::Bool(harness.has_window(window)));
         }
+        HarnessAction::ProbeGitHub(window) => harness.probe_github(window),
         HarnessAction::ClickText(window, label) => harness.click_text(window, &label),
         HarnessAction::ClickTarget(window, target) => harness.click_target(window, target),
         HarnessAction::ClickTargetOffset(window, target, offset) => {
@@ -538,6 +540,15 @@ impl DesktopInteractionHarness {
         application_root: impl AsRef<Path>,
         request: LaunchRequest,
     ) -> Result<Self, InteractionHarnessError> {
+        Self::launch_with_controls(application_root, request, ProductionControls::default())
+    }
+
+    /// Launch the production interaction harness with explicit service controls.
+    pub fn launch_with_controls(
+        application_root: impl AsRef<Path>,
+        request: LaunchRequest,
+        controls: ProductionControls,
+    ) -> Result<Self, InteractionHarnessError> {
         let application_root = application_root.as_ref();
         let configuration = application_root.join("configuration");
         let data = application_root.join("data");
@@ -556,7 +567,6 @@ impl DesktopInteractionHarness {
             data,
             cache,
         ));
-        let controls = ProductionControls::default();
         let (command_sender, command_receiver) = mpsc::channel();
         let (ready_sender, ready_receiver) = mpsc::channel();
         let driver = Arc::new(HeadlessDesktopDriver {
@@ -594,7 +604,10 @@ impl DesktopInteractionHarness {
                 Err(InteractionHarnessError::new(error))
             }
             Err(error) => {
-                let _ = thread.join();
+                // A slow startup can reach the command loop after this wait
+                // expires. Release its input so it can exit; joining here
+                // would wait forever for a command from this same thread.
+                drop(command_sender);
                 Err(InteractionHarnessError::new(format!(
                     "interaction harness did not start: {error}"
                 )))
@@ -604,6 +617,11 @@ impl DesktopInteractionHarness {
 
     pub fn has_window(&self, window: HarnessWindow) -> Result<bool, InteractionHarnessError> {
         self.request(HarnessAction::HasWindow(window))?.into_bool()
+    }
+
+    pub fn probe_github(&self, window: HarnessWindow) -> Result<(), InteractionHarnessError> {
+        self.request(HarnessAction::ProbeGitHub(window))?
+            .into_unit()
     }
 
     pub fn click_text(

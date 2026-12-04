@@ -4,7 +4,7 @@
 //! stay behind ParchMint-owned values. No checked text leaves this process.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     error::Error,
     fmt,
     future::Future,
@@ -428,7 +428,7 @@ struct SchedulerState {
     next_handle: u64,
     next_sequence: u64,
     newest: HashMap<DocumentId, RequestStamp>,
-    cancelled: HashSet<SpellcheckHandle>,
+    active_check: Option<SpellcheckHandle>,
     paused: bool,
     shutdown: bool,
 }
@@ -550,7 +550,7 @@ impl SchedulerShared {
                 next_handle: 1,
                 next_sequence: 1,
                 newest: HashMap::new(),
-                cancelled: HashSet::new(),
+                active_check: None,
                 paused: false,
                 shutdown: false,
             }),
@@ -630,9 +630,18 @@ impl SchedulerShared {
 
     fn cancel(&self, handle: SpellcheckHandle) {
         let mut state = self.state.lock().unwrap();
-        state.cancelled.insert(handle);
+        if state.active_check == Some(handle) {
+            state.active_check = None;
+        }
+        let queued = state
+            .queue
+            .iter()
+            .position(|job| job.handle == handle && job.work.priority().is_some())
+            .map(|index| state.queue.remove(index));
         drop(state);
-        self.changed.notify_one();
+        if let Some(job) = queued {
+            job.work.drop_check();
+        }
     }
 
     #[cfg(test)]
@@ -673,7 +682,7 @@ impl SchedulerShared {
 
     fn is_current(&self, handle: SpellcheckHandle, request: &SpellcheckRequest) -> bool {
         let state = self.state.lock().unwrap();
-        !state.cancelled.contains(&handle)
+        state.active_check == Some(handle)
             && state.newest.get(&request.document_id) == Some(&RequestStamp::from(request))
     }
 
@@ -701,7 +710,9 @@ impl SchedulerShared {
                     })
                     .map(|(index, _)| index)
                     .expect("a non-empty queue has a next item");
-                return Some(state.queue.remove(index));
+                let job = state.queue.remove(index);
+                state.active_check = job.work.priority().map(|_| job.handle);
+                return Some(job);
             }
             state = self.changed.wait(state).unwrap();
         }
@@ -990,43 +1001,29 @@ struct WordToken<'a> {
     end: usize,
 }
 
-fn word_tokens(text: &str) -> Vec<WordToken<'_>> {
-    let chars = text.char_indices().collect::<Vec<_>>();
-    let mut tokens = Vec::new();
-    let mut start_char = None;
-
-    for (char_index, (_, character)) in chars.iter().enumerate() {
-        let is_inner_apostrophe = matches!(character, '\'' | '’')
-            && start_char.is_some()
-            && chars
-                .get(char_index + 1)
-                .is_some_and(|(_, next)| next.is_alphabetic());
-        if character.is_alphabetic() || is_inner_apostrophe {
-            start_char.get_or_insert(char_index);
-        } else if let Some(start) = start_char.take() {
-            push_token(text, &chars, start, char_index, &mut tokens);
+fn word_tokens(text: &str) -> impl Iterator<Item = WordToken<'_>> {
+    let mut chars = text.char_indices().enumerate().peekable();
+    std::iter::from_fn(move || {
+        let (start, (start_byte, first)) = chars.find(|(_, (_, ch))| ch.is_alphabetic())?;
+        let mut end = start + 1;
+        let mut end_byte = start_byte + first.len_utf8();
+        while let Some((index, (byte, ch))) = chars.next() {
+            let inner_apostrophe = matches!(ch, '\'' | '’')
+                && chars
+                    .peek()
+                    .is_some_and(|(_, (_, next))| next.is_alphabetic());
+            if !ch.is_alphabetic() && !inner_apostrophe {
+                break;
+            }
+            end = index + 1;
+            end_byte = byte + ch.len_utf8();
         }
-    }
-    if let Some(start) = start_char {
-        push_token(text, &chars, start, chars.len(), &mut tokens);
-    }
-    tokens
-}
-
-fn push_token<'a>(
-    text: &'a str,
-    chars: &[(usize, char)],
-    start: usize,
-    end: usize,
-    tokens: &mut Vec<WordToken<'a>>,
-) {
-    let start_byte = chars[start].0;
-    let end_byte = chars.get(end).map_or(text.len(), |(byte, _)| *byte);
-    tokens.push(WordToken {
-        word: &text[start_byte..end_byte],
-        start,
-        end,
-    });
+        Some(WordToken {
+            word: &text[start_byte..end_byte],
+            start,
+            end,
+        })
+    })
 }
 
 struct CompletionState<T> {

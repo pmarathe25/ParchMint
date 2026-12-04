@@ -17,12 +17,21 @@ from package import (
     native_version,
     report_dpkg_shlibdeps_diagnostics,
     stage,
+    windows_sign,
 )
 from macos_signing import configure
 from verify_release import expected_assets, verify_existing_release
 
 
 class PackageTests(unittest.TestCase):
+    def test_windows_signature_is_timestamped_and_verified(self):
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch("package.subprocess.run") as run:
+            windows_sign(Path("app.exe"), "ABC123")
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(commands[0][:4], ["signtool", "sign", "/sha1", "ABC123"])
+        self.assertIn("/tr", commands[0])
+        self.assertEqual(commands[1][:4], ["signtool", "verify", "/pa", "/all"])
+
     def test_existing_release_must_match_commit_and_contain_every_asset(self):
         tag = "v1.2.3"
         commit = "0123456789abcdef"
@@ -57,9 +66,10 @@ class PackageTests(unittest.TestCase):
             mock.call("\n"),
         ])
 
-    def test_missing_apple_account_uses_ad_hoc_signing_but_partial_config_fails(self):
+    def test_missing_or_partial_apple_release_credentials_fail(self):
         with mock.patch.dict("os.environ", {}, clear=True), mock.patch("macos_signing.subprocess.run") as run:
-            configure()
+            with self.assertRaises(SystemExit):
+                configure()
             run.assert_not_called()
             with mock.patch.dict("os.environ", {"SIGNING_IDENTITY": "Developer ID: Test"}):
                 with self.assertRaises(SystemExit):

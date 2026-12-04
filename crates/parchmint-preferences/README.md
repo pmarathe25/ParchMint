@@ -30,6 +30,10 @@ and opaque credential reference are application preferences. API keys are not
 preference values or project resources.
 Compatible-provider streaming is opt-in because support varies by endpoint;
 older settings default to complete responses.
+Ask and Research can each store an optional complete system prompt override.
+Absent overrides use the shipped default; empty strings and whitespace are
+preserved exactly. Each override is limited to 32 KiB of UTF-8 text. Loading or
+saving larger values reports an error without truncating or replacing the file.
 
 ## Appearance events
 

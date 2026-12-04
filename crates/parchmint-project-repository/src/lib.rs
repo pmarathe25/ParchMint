@@ -309,14 +309,14 @@ impl AtomicWritePlan {
 pub struct StagedWrite {
     root: u64,
     generation: u64,
-    plan: AtomicWritePlan,
+    plan: Arc<AtomicWritePlan>,
 }
 impl StagedWrite {
     pub fn new(root: ProjectRootCapability, generation: u64, plan: AtomicWritePlan) -> Self {
         Self {
             root: root.0,
             generation,
-            plan,
+            plan: Arc::new(plan),
         }
     }
 
@@ -425,7 +425,7 @@ pub struct InMemoryAtomicWriter {
 struct WriterState {
     generation: u64,
     next_receipt: u64,
-    staged: BTreeMap<(u64, u64), AtomicWritePlan>,
+    staged: BTreeMap<(u64, u64), Arc<AtomicWritePlan>>,
 }
 impl InMemoryAtomicWriter {
     pub fn new(root: ProjectRootCapability) -> Self {
@@ -452,6 +452,7 @@ impl AtomicWriter for InMemoryAtomicWriter {
         let mut s = self.state.lock().expect("writer lock");
         s.generation += 1;
         let key = (self.root.0, s.generation);
+        let plan = Arc::new(plan);
         s.staged.insert(key, plan.clone());
         Ok(StagedWrite {
             root: self.root.0,
@@ -620,7 +621,7 @@ mod tests {
         let stale = StagedWrite {
             root: 1,
             generation: 99,
-            plan: plan(),
+            plan: Arc::new(plan()),
         };
         assert!(matches!(writer.commit(stale), Err(WriteError::Stale)));
         let foreign = StagedWrite::new(ProjectRootCapability::new(2), 1, plan());
@@ -639,7 +640,7 @@ mod tests {
 
         let staged = writer.stage(plan()).unwrap();
         let forged = StagedWrite {
-            plan: invalid_plan(),
+            plan: Arc::new(invalid_plan()),
             ..staged.clone()
         };
         assert!(!writer.validate_staged(&forged).is_valid());

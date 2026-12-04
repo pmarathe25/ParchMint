@@ -637,6 +637,7 @@ impl ApplicationServices {
 #[derive(Clone)]
 pub struct PlatformServices {
     pub credentials: Option<Arc<dyn CredentialStore>>,
+    pub github_credentials: Option<Arc<dyn CredentialStore>>,
     pub session_credentials: Option<Arc<dyn CredentialStore>>,
     pub menus: Arc<dyn MenuService>,
     pub menu_activations: Option<Arc<dyn MenuActivationService>>,
@@ -655,6 +656,7 @@ pub struct PlatformServices {
 /// short-lived typed view after checking the exact session generation.
 #[derive(Clone)]
 pub struct ProjectUiServices {
+    github_sync: Option<Arc<dyn ProjectGitHubSyncPort>>,
     assistant: Option<Arc<dyn AssistantWorkflowPort>>,
     application: ApplicationServices,
     query: Arc<dyn ProjectSnapshotQuery>,
@@ -698,6 +700,7 @@ impl ProjectUiServices {
     ) -> Self {
         Self {
             assistant: None,
+            github_sync: None,
             application,
             query,
             history,
@@ -722,7 +725,15 @@ impl ProjectUiServices {
         self.assistant = Some(assistant);
         self
     }
+
+    pub fn with_github_sync(mut self, github_sync: Arc<dyn ProjectGitHubSyncPort>) -> Self {
+        self.github_sync = Some(github_sync);
+        self
+    }
 }
+
+mod github;
+pub use github::*;
 
 /// Maximum captured selection size; Check reserves remaining room for its target.
 pub const MAX_ASSISTANT_SELECTION_BYTES: usize = 32 * 1024;
@@ -794,21 +805,24 @@ pub struct AssistantWorkflowRequest {
     pub target: Option<parchmint_domain::NodeId>,
     /// Optional evidence scope. Check also includes its separate target.
     pub context_scope: Option<parchmint_domain::NodeId>,
-    /// Exact editor selection captured at submission, when selection-only is enabled.
+    /// Exact revision-bound selection captured for an attachment or legacy selection-only request.
     pub selected_text: Option<AssistantSelectedText>,
+    /// True limits retrieval/history to the selection; false adds a revision-bound attachment.
+    pub selection_is_exclusive: bool,
     /// Explicit project nodes, expanded to their current descendant documents.
     pub pinned_context: Vec<parchmint_domain::NodeId>,
     /// Exclusions take precedence over every implicit or pinned context source.
     pub excluded_context: Vec<parchmint_domain::NodeId>,
     pub history: Vec<AssistantHistoryTurn>,
-    /// These are granted only in response to an explicit author request.
+    /// Legacy explicit note scope; retrieved document notes are always included.
     pub include_notes: bool,
     /// Set only by a local user control; never inferred from provider output.
     pub explicit_notes: Option<AssistantExplicitNotes>,
+    /// Retained for compatibility; the read-only assistant rejects note creation.
     pub create_note: bool,
     /// Captured editor revisions, including edits not yet persisted.
     pub live_documents: Vec<CanonicalProjection>,
-    /// An explicit request to propose an edit to one verified Check passage.
+    /// Legacy Check edit request; new requests reject this mutation path.
     pub edit_proposal: Option<AssistantEditProposalRequest>,
 }
 
@@ -840,6 +854,10 @@ pub struct AssistantSelectedText {
 /// A previous exchange, tagged with the actual destination and note access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssistantHistoryTurn {
+    /// Captured prior excerpts, replayed only as bounded historical reference data.
+    pub captured_context: Vec<ContextPassage>,
+    /// Complete transitive project provenance; None means unknown legacy history.
+    pub context_document_ids: Option<Vec<String>>,
     pub question: String,
     pub answer: String,
     pub provider_binding: String,
@@ -866,6 +884,9 @@ pub struct AssistantWorkflowResult {
     pub web_retrieved_at_unix_seconds: Option<u64>,
     pub provider_binding: String,
     pub notes_derived: bool,
+    /// Union of current evidence and retained history provenance; None is legacy/unknown.
+    #[serde(default)]
+    pub history_document_ids: Option<Vec<String>>,
     /// Session-owned proposal target; older saved conversations lack this field.
     #[serde(skip)]
     pub edit_proposal_target: Option<AssistantEditProposalTarget>,
@@ -919,6 +940,9 @@ pub struct AssistantSavedThread {
     #[serde(default)]
     pub research_import: Option<AssistantSavedResearchImport>,
     pub draft: String,
+    /// Accepted prompts retained for composer Up/Down recall.
+    #[serde(default)]
+    pub prompt_history: Vec<String>,
     pub turns: Vec<AssistantSavedTurn>,
     pub note_proposal: Option<String>,
     pub interrupted_prompts: Vec<String>,
@@ -1048,6 +1072,13 @@ impl ProjectUiAccess<'_> {
         use_service: impl FnOnce(Option<&dyn AssistantWorkflowPort>) -> R,
     ) -> Result<R, StaleProjectSession> {
         Ok(use_service(self.services()?.assistant.as_deref()))
+    }
+
+    pub fn github_sync<R>(
+        &self,
+        use_service: impl FnOnce(Option<&dyn ProjectGitHubSyncPort>) -> R,
+    ) -> Result<R, StaleProjectSession> {
+        Ok(use_service(self.services()?.github_sync.as_deref()))
     }
 
     pub fn snapshot<R>(
@@ -1248,6 +1279,7 @@ impl PlatformServices {
     ) -> Self {
         Self {
             credentials: None,
+            github_credentials: None,
             session_credentials: None,
             menus,
             menu_activations: None,

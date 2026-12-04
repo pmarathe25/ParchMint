@@ -457,13 +457,13 @@ fn story_corpus_reports_retrieval_recall_and_scope_separately() {
     let current = block_on(preferences.load()).unwrap();
     block_on(preferences.update(
         current.revision,
-        PreferenceCommand::SetAssistant(AssistantPreferences {
+        PreferenceCommand::SetAssistant(Box::new(AssistantPreferences {
             provider: AssistantProvider::OpenAiCompatible,
             endpoint,
             model: "offline-eval".into(),
             authentication: AssistantAuthentication::None,
             ..Default::default()
-        }),
+        })),
     ))
     .unwrap();
     let fixture = NativeFixture::new();
@@ -514,6 +514,7 @@ fn story_corpus_reports_retrieval_recall_and_scope_separately() {
             target: Some(target),
             context_scope: None,
             selected_text: None,
+            selection_is_exclusive: true,
             pinned_context: Vec::new(),
             excluded_context: if case.exclude_support {
                 vec![NodeId::from_bytes([213; 16])]
@@ -553,7 +554,10 @@ fn story_corpus_reports_retrieval_recall_and_scope_separately() {
         let support_found = contains(support, case.support);
         let qualifier_found = contains(qualifier, case.qualifier);
         if case.name == "crowded context" {
-            assert!(qualifier_found, "repeated passages crowded out the qualifier");
+            assert!(
+                qualifier_found,
+                "repeated passages crowded out the qualifier"
+            );
         }
         if case.exclude_support {
             assert!(

@@ -37,6 +37,11 @@ button background, hover state, pointer cursor, or disabled-control color. Pair
 status color with a word or icon so meaning does not depend on color alone.
 Use sentence case for labels in lists, forms, and navigation.
 
+Keep task surfaces terse. Omit filler such as an unavailable estimate, a subtitle
+that repeats the title, or a permanent hint for a familiar control. In the
+assistant, reference syntax belongs in a tooltip. Surface a missing value when
+it blocks the next action. Put optional explanations behind a disclosure.
+
 ## Buttons and text actions
 
 Start with `components::semantic_button` for a standard secondary text button.
@@ -59,13 +64,45 @@ focus, and disabled states. Reserve confirmation for an action that would actual
 lose work. Show a configured keyboard shortcut in the tooltip for any action
 that has one.
 
+Give quiet navigation controls a visible cue at rest, such as a trailing chevron
+on a row that opens another view. Present a selected repository or other
+read-only summary as plain content. For mutually exclusive choices, keep each
+label stable and move the selection indicator when the choice changes.
+
+Reuse the same picker and item actions wherever a choice appears. Offer valid
+choices directly. Keep occasional item operations such as rename and delete in
+the same row menu or right-click menu used elsewhere. Make external links
+recognizable and visually distinct from static values and commit buttons.
+
+Size a picker to its contents. A short list should show the choices directly.
+Add search when the list is long enough to benefit from it. Cap the height of
+long lists and keep the primary action visible while the choices scroll.
+Check the empty, one-item, and long-list layouts at the smallest supported
+window size.
+
 ## Icons
 
 Use the pencil SVG catalog through `icons::icon_sized`. Toolbar symbols share a
 24 px source grid and render at 20 px with centered optical bounds. Navigation
 symbols render at 24 px; small inline actions use 16–18 px. Match visual weight
-and vertical alignment before adding an icon to a shared row. Prefer text when a
-symbol needs an explanation to identify its action.
+and vertical alignment before adding an icon to a shared row. Use a familiar
+symbol and a short tooltip for frequent compact actions such as copy, refresh,
+and close. Use text for a consequential or unfamiliar choice. Check adjacent
+icons together: two actions with different meanings should be distinguishable
+at their rendered size.
+
+## Account and repository connections
+
+Show the writer's current state when the panel opens. Offer sign-in when it is
+needed, a picker when access is available, and the repository name and sync
+status for a connected project. Put setup help at the step that needs it.
+Distinguish an empty picker from a failed request and give the next action for
+each. Keep the chosen destination visible before publishing.
+
+Keep the device code and copy action available while the browser sign-in is
+pending. For slow operations, name the operation in progress, acknowledge the
+click immediately, and prevent duplicate submissions. Preserve the user's
+selection and draft input when a retry is possible.
 
 ## Dragging and dropping
 

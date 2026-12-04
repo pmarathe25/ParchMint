@@ -14,3 +14,6 @@ workspace = true
 parchmint-project-format = { path = "../parchmint-project-format" }
 parchmint-project-repository = { path = "../parchmint-project-repository" }
 sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "=0.1.11"

@@ -37,10 +37,11 @@ fn assistant_configuration_is_shared_and_survives_restart() {
         monthly_budget_cents: 8_000,
         warning_cents: 6_000,
         reset_day: 1,
+        ..AssistantPreferences::default()
     };
     block_on(service.update(
         initial.revision,
-        PreferenceCommand::SetAssistant(profile.clone()),
+        PreferenceCommand::SetAssistant(Box::new(profile.clone())),
     ))
     .unwrap();
     let reopened = block_on(FilePreferenceStore::new(file.path()).load()).unwrap();
@@ -61,6 +62,78 @@ impl TemporaryFile {
     fn path(&self) -> &Path {
         &self.path
     }
+}
+
+#[test]
+fn full_system_prompts_round_trip_exactly_and_restore_independently() {
+    let file = TemporaryFile::new("assistant-system-prompts");
+    fs::write(file.path(), br#"{"version":2,"revision":4,"preferences":{"appearance":"Dark","recent_projects":[],"global_dictionary":[]}}"#).unwrap();
+    let service = PreferenceCoordinator::new(Arc::new(FilePreferenceStore::new(file.path())));
+    let current = block_on(service.load()).unwrap();
+    assert_eq!(current.values.assistant.ask_system_prompt, None);
+    assert_eq!(current.values.assistant.research_system_prompt, None);
+    let mut profile = current.values.assistant;
+    profile.ask_system_prompt = Some("  Full Ask prompt\nwith deliberate whitespace.\n".into());
+    profile.research_system_prompt = Some(String::new());
+    let saved = block_on(service.update(
+        current.revision,
+        PreferenceCommand::SetAssistant(Box::new(profile.clone())),
+    ))
+    .unwrap();
+    assert_eq!(
+        block_on(FilePreferenceStore::new(file.path()).load())
+            .unwrap()
+            .values
+            .assistant,
+        profile
+    );
+    profile.ask_system_prompt = None;
+    let restored = block_on(service.update(
+        saved.revision,
+        PreferenceCommand::SetAssistant(Box::new(profile)),
+    ))
+    .unwrap();
+    let reopened = block_on(FilePreferenceStore::new(file.path()).load()).unwrap();
+    assert_eq!(reopened, restored);
+    assert_eq!(reopened.values.assistant.ask_system_prompt, None);
+    assert_eq!(
+        reopened.values.assistant.research_system_prompt,
+        Some(String::new())
+    );
+}
+
+#[test]
+fn oversized_system_prompts_are_rejected_without_replacing_saved_preferences() {
+    let file = TemporaryFile::new("assistant-system-prompt-limit");
+    let service = PreferenceCoordinator::new(Arc::new(FilePreferenceStore::new(file.path())));
+    let current = block_on(service.load()).unwrap();
+    let mut profile = current.values.assistant;
+    profile.ask_system_prompt =
+        Some("é".repeat(parchmint_preferences::MAX_ASSISTANT_SYSTEM_PROMPT_BYTES / 2));
+    let saved = block_on(service.update(
+        current.revision,
+        PreferenceCommand::SetAssistant(Box::new(profile.clone())),
+    ))
+    .unwrap();
+    let original = fs::read(file.path()).unwrap();
+    profile.ask_system_prompt.as_mut().unwrap().push('é');
+    assert!(matches!(
+        block_on(service.update(
+            saved.revision,
+            PreferenceCommand::SetAssistant(Box::new(profile))
+        )),
+        Err(PreferenceError::InvalidAssistantSettings(_))
+    ));
+    assert_eq!(fs::read(file.path()).unwrap(), original);
+    let mut values = saved.values.clone();
+    values.assistant.research_system_prompt =
+        Some("x".repeat(parchmint_preferences::MAX_ASSISTANT_SYSTEM_PROMPT_BYTES + 1));
+    assert!(matches!(
+        block_on(FilePreferenceStore::new(file.path()).compare_and_save(saved.revision, &values)),
+        Err(PreferenceError::InvalidAssistantSettings(_))
+    ));
+    assert_eq!(block_on(service.load()).unwrap(), saved);
+    assert_eq!(fs::read(file.path()).unwrap(), original);
 }
 
 impl Drop for TemporaryFile {

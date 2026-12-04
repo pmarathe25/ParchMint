@@ -1179,6 +1179,7 @@ enum WireCheckpointCategory {
     StructuralChange,
     NamedSnapshot,
     Restoration,
+    Combined,
 }
 
 impl From<CheckpointCategory> for WireCheckpointCategory {
@@ -1189,6 +1190,7 @@ impl From<CheckpointCategory> for WireCheckpointCategory {
             CheckpointCategory::StructuralChange => Self::StructuralChange,
             CheckpointCategory::NamedSnapshot => Self::NamedSnapshot,
             CheckpointCategory::Restoration => Self::Restoration,
+            CheckpointCategory::Combined => Self::Combined,
         }
     }
 }
@@ -1201,6 +1203,7 @@ impl From<WireCheckpointCategory> for CheckpointCategory {
             WireCheckpointCategory::StructuralChange => Self::StructuralChange,
             WireCheckpointCategory::NamedSnapshot => Self::NamedSnapshot,
             WireCheckpointCategory::Restoration => Self::Restoration,
+            WireCheckpointCategory::Combined => Self::Combined,
         }
     }
 }

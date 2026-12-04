@@ -11,7 +11,7 @@ publish.workspace = true
 default = ["diagnostics", "gpu-renderer"]
 diagnostics = ["dep:parchmint-diagnostics", "parchmint-ui-iced/diagnostics"]
 gpu-renderer = ["parchmint-ui-iced/gpu-renderer"]
-interaction-harness = ["diagnostics", "parchmint-diagnostics/capture", "parchmint-platform-native/interaction-harness", "parchmint-ui-iced/interaction-harness"]
+interaction-harness = ["diagnostics", "parchmint-diagnostics/capture", "parchmint-history-git2/test-control", "parchmint-platform-native/interaction-harness", "parchmint-ui-iced/interaction-harness"]
 renderer-verification = ["parchmint-ui-iced/renderer-verification"]
 
 [[bin]]
@@ -52,10 +52,14 @@ parchmint-spellcheck-en-us = { path = "../parchmint-spellcheck-en-us" }
 parchmint-ui-api = { path = "../parchmint-ui-api" }
 parchmint-ui-iced = { path = "../parchmint-ui-iced" }
 parchmint-workspace-state = { path = "../parchmint-workspace-state" }
+reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
+tempfile = "=3.27.0"
 sha2.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 chrono = "=0.4.42"
 
 [dev-dependencies]
 parchmint-editor-core = { path = "../parchmint-editor-core" }
+parchmint-history-git2 = { path = "../parchmint-history-git2", features = ["test-control"] }
 parchmint-test-support = { path = "../../tests/parchmint-test-support" }

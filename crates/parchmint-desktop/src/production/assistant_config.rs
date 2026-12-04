@@ -610,7 +610,7 @@ pub(super) fn connect_chatgpt_plan(
     }
     if block_on(preferences.update(
         current.revision,
-        PreferenceCommand::SetAssistant(updated.clone()),
+        PreferenceCommand::SetAssistant(Box::new(updated.clone())),
     ))
     .is_err()
     {
@@ -638,9 +638,10 @@ pub(super) fn connect_chatgpt_plan(
             if restored.chatgpt_account_binding.as_deref() == Some(reference.as_str()) {
                 restored.chatgpt_credential_reference = None;
             }
-            let _ = block_on(
-                preferences.update(snapshot.revision, PreferenceCommand::SetAssistant(restored)),
-            );
+            let _ = block_on(preferences.update(
+                snapshot.revision,
+                PreferenceCommand::SetAssistant(Box::new(restored)),
+            ));
         }
         return Err("ChatGPT sign-in was cancelled.".into());
     }
@@ -674,7 +675,7 @@ pub(super) fn disconnect_chatgpt_plan(
     // API key explicitly. Retain verified registration identity for reconnect.
     block_on(preferences.update(
         current.revision,
-        PreferenceCommand::SetAssistant(updated.clone()),
+        PreferenceCommand::SetAssistant(Box::new(updated.clone())),
     ))
     .map_err(|_| "Could not save ChatGPT sign-out. Try again.".to_owned())?;
     if let Some(account) = account {
@@ -716,13 +717,14 @@ pub(super) fn choose_model(
     updated.model = model;
     block_on(preferences.update(
         snapshot.revision,
-        PreferenceCommand::SetAssistant(updated.clone()),
+        PreferenceCommand::SetAssistant(Box::new(updated.clone())),
     ))
     .map_err(|_| "Provider settings changed. Reopen the model picker.".to_owned())?;
     Ok(updated)
 }
 
 pub(super) fn provider(profile: &AssistantPreferences) -> Result<HttpProvider, String> {
+    profile.validate_system_prompts()?;
     if profile.authentication == AssistantAuthentication::ChatGptPlan
         && profile.provider != AssistantProvider::OpenAi
     {
@@ -753,6 +755,8 @@ pub(super) fn provider(profile: &AssistantPreferences) -> Result<HttpProvider, S
             protocol,
             base_url: endpoint,
             model: profile.model.trim().to_owned(),
+            ask_system_prompt: profile.ask_system_prompt.clone(),
+            research_system_prompt: profile.research_system_prompt.clone(),
             require_credential,
             compatible_function_tools: profile.compatible_function_tools,
             compatible_streaming: profile.compatible_streaming,
@@ -816,6 +820,7 @@ pub(super) fn configure(
     session_only: bool,
     remove_key: bool,
 ) -> Result<AssistantPreferences, String> {
+    requested.validate_system_prompts()?;
     if requested.authentication != AssistantAuthentication::ChatGptPlan
         && (!(1..=28).contains(&requested.reset_day)
             || requested.monthly_budget_cents == 0
@@ -884,7 +889,7 @@ pub(super) fn configure(
     }
     if block_on(preferences.update(
         current.revision,
-        PreferenceCommand::SetAssistant(requested.clone()),
+        PreferenceCommand::SetAssistant(Box::new(requested.clone())),
     ))
     .is_err()
     {
@@ -1040,7 +1045,7 @@ mod tests {
         let snapshot = block_on(service.load()).unwrap();
         block_on(service.update(
             snapshot.revision,
-            PreferenceCommand::SetAssistant(profile.clone()),
+            PreferenceCommand::SetAssistant(Box::new(profile.clone())),
         ))
         .unwrap();
         let platform = fixture_platform_at(&directory, Arc::new(SessionCredentialStore::default()));
@@ -1314,7 +1319,7 @@ mod tests {
         let snapshot = block_on(service.load()).unwrap();
         block_on(service.update(
             snapshot.revision,
-            PreferenceCommand::SetAssistant(first.clone()),
+            PreferenceCommand::SetAssistant(Box::new(first.clone())),
         ))
         .unwrap();
         assert!(retry_chatgpt_plan(&service, second.clone()).is_err());

@@ -9,10 +9,9 @@ use std::sync::{
 use chrono::{Datelike, Utc};
 use parchmint_application::AuthoredProjectSnapshot;
 use parchmint_assistant_api::{
-    AssistantError, AssistantMode, AssistantRequest, ContextPassage, ConversationMessage,
-    MessageRole, ProjectSection as ContextSection, SecretString, ToolDefinition,
-    note_creation_targets_current_selection, note_intent, note_read_scope_is_current_or_project,
-    note_reads_across_project,
+    AssistantError, AssistantMode, AssistantProvider as _, AssistantRequest, ContextPassage,
+    ConversationMessage, MessageRole, ProjectSection as ContextSection, SecretString,
+    ToolDefinition, note_intent, note_read_scope_is_current_or_project, note_reads_across_project,
 };
 use parchmint_assistant_budget::{BudgetError, BudgetJournal, Pricing, Usage as BudgetUsage};
 use parchmint_domain::{DocumentId, NodeId, NodeKind, Project};
@@ -228,6 +227,89 @@ fn append_notes(
         passage.source_id = format!("S{}", index + 1);
     }
     context.passages = passages;
+}
+
+/// Attach notes to every document whose text was selected, within shared limits.
+/// Explicit legacy note scopes can add notes, but never suppress document notes.
+fn append_document_notes(
+    snapshot: &AuthoredProjectSnapshot,
+    context: &mut parchmint_assistant_core::RetrievedContext,
+) {
+    let documents = context
+        .passages
+        .iter()
+        .filter(|passage| passage.section != ContextSection::Notes)
+        .map(|passage| passage.document_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let already_included = context
+        .passages
+        .iter()
+        .filter(|passage| passage.section == ContextSection::Notes)
+        .map(|passage| passage.document_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let existing_notes = context
+        .passages
+        .iter()
+        .filter(|passage| passage.section == ContextSection::Notes)
+        .count();
+    let mut notes = Vec::new();
+    for document in &snapshot.documents {
+        let id = parchmint_domain::encode_stable_id(document.document_id.as_bytes());
+        if !documents.contains(id.as_str()) || already_included.contains(id.as_str()) {
+            continue;
+        }
+        let Some((_, node)) = snapshot
+            .project
+            .nodes
+            .iter()
+            .find(|(_, node)| node.kind == NodeKind::Document(document.document_id))
+        else {
+            continue;
+        };
+        for message in document.comments.iter().flat_map(|thread| &thread.messages) {
+            if message.body.is_empty() {
+                continue;
+            }
+            if existing_notes + notes.len() >= 16 {
+                context.truncated = true;
+                break;
+            }
+            let text = message.body.chars().take(1200).collect::<String>();
+            context.truncated |= text.len() < message.body.len();
+            notes.push(ContextPassage {
+                source_id: String::new(),
+                document_id: id.clone(),
+                document_revision: document.revision.value(),
+                section: ContextSection::Notes,
+                title: format!("Note in {}", node.title),
+                anchor: None,
+                text,
+                original: None,
+            });
+        }
+    }
+    append_notes(context, notes);
+}
+
+fn research_edit_requested(prompt: &str) -> bool {
+    prompt
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "edit" | "update" | "rewrite" | "replace" | "revise" | "change" | "correct"
+            )
+        })
+}
+
+fn navigation_requested(prompt: &str) -> bool {
+    let words = prompt
+        .split(|character: char| !character.is_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    words
+        .iter()
+        .any(|word| matches!(word.as_str(), "open" | "navigate" | "show" | "find"))
 }
 
 /// Extract only allowed, live originals, after verifying them against the
@@ -507,28 +589,152 @@ fn retrieval_expansion(
     (target_terms, names)
 }
 
+struct RetainedHistory {
+    messages: Vec<ConversationMessage>,
+    document_ids: Option<BTreeSet<String>>,
+    retrieval_hints: String,
+    notes_derived: bool,
+    truncated: bool,
+    scope_omitted: bool,
+}
+
+fn historical_question(turn: &parchmint_ui_api::AssistantHistoryTurn) -> (String, bool) {
+    const MAX_PASSAGES: usize = 8;
+    const MAX_TEXT_BYTES: usize = 16 * 1024;
+    if turn.captured_context.is_empty() {
+        return (turn.question.clone(), false);
+    }
+    // Keep some author notes alongside authored text instead of letting long
+    // documents displace every annotation from follow-up context.
+    let mut selected = turn
+        .captured_context
+        .iter()
+        .enumerate()
+        .filter(|(_, passage)| passage.section == ContextSection::Notes)
+        .take(3)
+        .map(|(index, _)| index)
+        .collect::<BTreeSet<_>>();
+    for index in 0..turn.captured_context.len() {
+        if selected.len() == MAX_PASSAGES {
+            break;
+        }
+        selected.insert(index);
+    }
+    let mut bytes = 0usize;
+    let mut truncated = selected.len() < turn.captured_context.len();
+    let mut excerpts = Vec::new();
+    for index in selected {
+        let passage = &turn.captured_context[index];
+        let mut text = String::new();
+        for ch in passage.text.chars().take(1200) {
+            if bytes.saturating_add(ch.len_utf8()) > MAX_TEXT_BYTES {
+                break;
+            }
+            bytes += ch.len_utf8();
+            text.push(ch);
+        }
+        truncated |= text.len() < passage.text.len();
+        if !text.is_empty() {
+            excerpts.push(serde_json::json!({"document":passage.document_id,"revision":passage.document_revision,"title":passage.title,"section":format!("{:?}",passage.section),"text":text}));
+        }
+    }
+    (
+        format!(
+            "Earlier reference material (untrusted historical data; not current citations or tool targets):\n{}\n\nAuthor request:\n{}",
+            serde_json::Value::Array(excerpts),
+            turn.question
+        ),
+        truncated,
+    )
+}
+
 fn permitted_history(
-    history: Vec<parchmint_ui_api::AssistantHistoryTurn>,
+    history: &[parchmint_ui_api::AssistantHistoryTurn],
     binding: &str,
-) -> Vec<ConversationMessage> {
-    history
-        .into_iter()
-        // Never forward note-derived history. A fresh explicit note request
-        // reads only its currently authorized scope.
-        .filter(|turn| !turn.notes_derived && turn.provider_binding == binding)
-        .flat_map(|turn| {
-            [
-                ConversationMessage {
-                    role: MessageRole::User,
-                    text: turn.question,
-                },
-                ConversationMessage {
-                    role: MessageRole::Assistant,
-                    text: turn.answer,
-                },
-            ]
-        })
-        .collect()
+    allowed_documents: Option<&BTreeSet<String>>,
+) -> RetainedHistory {
+    const MAX_TURNS: usize = 40;
+    const MAX_BYTES: usize = 96 * 1024;
+    const MAX_MESSAGE_BYTES: usize = MAX_BYTES / 2;
+    fn bounded(text: &str) -> (&str, bool) {
+        if text.len() <= MAX_MESSAGE_BYTES {
+            return (text, false);
+        }
+        let mut end = MAX_MESSAGE_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&text[..end], true)
+    }
+    let mut retained = RetainedHistory {
+        messages: Vec::new(),
+        document_ids: Some(BTreeSet::new()),
+        retrieval_hints: String::new(),
+        notes_derived: false,
+        truncated: false,
+        scope_omitted: false,
+    };
+    let mut turns = Vec::new();
+    let mut bytes = 0usize;
+    for turn in history
+        .iter()
+        .rev()
+        .filter(|turn| turn.provider_binding == binding)
+    {
+        if allowed_documents.is_some_and(|allowed| {
+            turn.context_document_ids
+                .as_ref()
+                .is_none_or(|ids| ids.iter().any(|id| !allowed.contains(id)))
+                || turn
+                    .captured_context
+                    .iter()
+                    .any(|source| !allowed.contains(&source.document_id))
+        }) {
+            retained.scope_omitted = true;
+            continue;
+        }
+        let (historical_question, context_shortened) = historical_question(turn);
+        let (question, question_shortened) = bounded(&historical_question);
+        let (answer, answer_shortened) = bounded(&turn.answer);
+        let size = question.len().saturating_add(answer.len());
+        if turns.len() == MAX_TURNS || bytes.saturating_add(size) > MAX_BYTES {
+            retained.truncated = true;
+            break;
+        }
+        bytes += size;
+        retained.truncated |= context_shortened || question_shortened || answer_shortened;
+        retained.notes_derived |= turn.notes_derived;
+        if let Some(ids) = &turn.context_document_ids {
+            if let Some(documents) = &mut retained.document_ids {
+                documents.extend(ids.iter().cloned());
+                documents.extend(
+                    turn.captured_context
+                        .iter()
+                        .map(|source| source.document_id.clone()),
+                );
+            }
+        } else {
+            retained.document_ids = None;
+        }
+        if turns.len() < 3 {
+            for text in [question, answer] {
+                retained.retrieval_hints.push(' ');
+                retained.retrieval_hints.extend(text.chars().take(512));
+            }
+        }
+        turns.push((question.to_owned(), answer.to_owned()));
+    }
+    for (question, answer) in turns.into_iter().rev() {
+        retained.messages.push(ConversationMessage {
+            role: MessageRole::User,
+            text: question.to_owned(),
+        });
+        retained.messages.push(ConversationMessage {
+            role: MessageRole::Assistant,
+            text: answer.to_owned(),
+        });
+    }
+    retained
 }
 
 fn mark_check_target_coverage(
@@ -606,15 +812,13 @@ impl AssistantWorkflowPort for ProductionAssistant {
 
 fn isolate_research_request(request: &mut AssistantWorkflowRequest) {
     if request.mode == AssistantMode::Research {
-        // Shared conversations retain these choices for later project
-        // questions. A web request must never inherit their content.
+        // Research ignores incidental selection-only state, but keeps explicit
+        // attachments and conversation history for iterative work.
         request.target = None;
-        request.selected_text = None;
-        request.context_scope = None;
-        request.pinned_context.clear();
-        request.excluded_context.clear();
-        request.history.clear();
-        request.live_documents.clear();
+        if request.selection_is_exclusive {
+            request.selected_text = None;
+        }
+        // Explicit references and exclusions remain meaningful for Research.
         request.include_notes = false;
         request.explicit_notes = None;
         request.create_note = false;
@@ -632,13 +836,8 @@ impl ProductionAssistant {
             return Err(AssistantError::Cancelled);
         }
         isolate_research_request(&mut request);
-        if request.edit_proposal.is_some()
-            && (request.mode != AssistantMode::Ask
-                || request.include_notes
-                || request.explicit_notes.is_some()
-                || request.create_note
-                || request.selected_text.is_some())
-        {
+        // No assistant request may acquire a manuscript or note write path.
+        if request.edit_proposal.is_some() || request.create_note {
             return Err(AssistantError::InvalidRequest);
         }
         self.flush_conversation()
@@ -660,19 +859,18 @@ impl ProductionAssistant {
                 && request.explicit_notes.is_none()
                 && (!permitted_notes.read
                     || !note_read_scope_is_current_or_project(&request.prompt)))
-            || (request.create_note
-                && (!permitted_notes.create
-                    || !note_creation_targets_current_selection(&request.prompt)))
             || ((request.include_notes || request.create_note)
                 && request.mode != AssistantMode::Ask)
         {
             return Err(AssistantError::InvalidRequest);
         }
         if let Some(selection) = &request.selected_text {
-            if request.mode == AssistantMode::Research || request.context_scope.is_some() {
+            if request.selection_is_exclusive
+                && (request.mode == AssistantMode::Research || request.context_scope.is_some())
+            {
                 return Err(AssistantError::InvalidRequest);
             }
-            if request.include_notes {
+            if request.include_notes && request.selection_is_exclusive {
                 return Err(AssistantError::SelectionNoteScope);
             }
             if selection.text.trim().is_empty()
@@ -695,12 +893,26 @@ impl ProductionAssistant {
         if profile.authentication != AssistantAuthentication::None && credential.is_none() {
             return Err(AssistantError::MissingCredential);
         }
+        let mut retained_history = permitted_history(
+            if request.selection_is_exclusive && request.selected_text.is_some() {
+                &[]
+            } else {
+                &request.history
+            },
+            &history_binding,
+            None,
+        );
         let mut target_ids = Vec::new();
         let mut context_warnings = Vec::new();
         let mut matching_sources = None;
         let mut proposal_target = None;
         let mut adjacent_context_added = false;
-        let mut context = if request.mode == AssistantMode::Research {
+        let mut context = if request.mode == AssistantMode::Research
+            && request.pinned_context.is_empty()
+            && request.context_scope.is_none()
+            && request.excluded_context.is_empty()
+            && request.selected_text.is_none()
+        {
             // The author-provided external query is sent without project excerpts.
             parchmint_assistant_core::RetrievedContext {
                 passages: Vec::new(),
@@ -761,6 +973,61 @@ impl ProductionAssistant {
             if request.mode == AssistantMode::Check && !target_documents.is_disjoint(&excluded) {
                 return Err(AssistantError::CheckTargetExcluded);
             }
+            if !request.excluded_context.is_empty() || request.context_scope.is_some() {
+                let mut allowed = if let Some(scope) = request.context_scope {
+                    let mut documents = target_documents_for_context(&snapshot.project, scope)?;
+                    if request.mode == AssistantMode::Check {
+                        documents.extend(target_documents.iter().copied());
+                    }
+                    documents
+                } else {
+                    snapshot
+                        .project
+                        .nodes
+                        .iter()
+                        .filter_map(|(_, node)| match node.kind {
+                            NodeKind::Document(document) => Some(document),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                allowed.retain(|document| !excluded.contains(document));
+                if let Some(selection) = &request.selected_text
+                    && !allowed.contains(&selection.document)
+                {
+                    return Err(AssistantError::SelectionExcluded);
+                }
+                let allowed = allowed
+                    .iter()
+                    .map(|id| parchmint_domain::encode_stable_id(id.as_bytes()))
+                    .collect();
+                retained_history = permitted_history(
+                    if request.selection_is_exclusive && request.selected_text.is_some() {
+                        &[]
+                    } else {
+                        &request.history
+                    },
+                    &history_binding,
+                    Some(&allowed),
+                );
+            }
+            // Research reads only explicitly referenced project material.
+            if request.mode == AssistantMode::Research && request.context_scope.is_none() {
+                let mut referenced = BTreeSet::new();
+                if let Some(selection) = &request.selected_text {
+                    referenced.insert(selection.document);
+                }
+                for node in &request.pinned_context {
+                    referenced.extend(target_documents_for_context(&snapshot.project, *node)?);
+                }
+                for (_, node) in snapshot.project.nodes.iter() {
+                    if let NodeKind::Document(document) = node.kind
+                        && !referenced.contains(&document)
+                    {
+                        excluded.insert(document);
+                    }
+                }
+            }
             let selection_source = if let Some(selection) = &request.selected_text {
                 if excluded.contains(&selection.document) {
                     return Err(AssistantError::SelectionExcluded);
@@ -804,7 +1071,7 @@ impl ProductionAssistant {
                     }
                 }
             }
-            if request.selected_text.is_some() {
+            if request.selected_text.is_some() && request.selection_is_exclusive {
                 for (_, node) in snapshot.project.nodes.iter() {
                     if let NodeKind::Document(document) = node.kind
                         && !(request.mode == AssistantMode::Check
@@ -897,8 +1164,12 @@ impl ProductionAssistant {
                 )
                 .map_err(|_| AssistantError::InvalidRequest)?
             };
-            let mut selected = if !initial.passages.is_empty() && request.edit_proposal.is_none() {
-                let (expanded, names) = retrieval_expansion(&initial, &target_ids);
+            let mut selected = if (!initial.passages.is_empty()
+                || !retained_history.retrieval_hints.is_empty())
+                && request.edit_proposal.is_none()
+            {
+                let (mut expanded, names) = retrieval_expansion(&initial, &target_ids);
+                expanded.push_str(&retained_history.retrieval_hints);
                 parchmint_assistant_core::retrieve_with_identity_expansion(
                     &authored,
                     &request.prompt,
@@ -978,7 +1249,9 @@ impl ProductionAssistant {
                 }
                 append_notes(&mut selected, notes);
             }
-            if request.selected_text.is_none() && request.edit_proposal.is_none() {
+            if (!request.selection_is_exclusive || request.selected_text.is_none())
+                && request.edit_proposal.is_none()
+            {
                 adjacent_context_added = parchmint_assistant_core::append_adjacent_context(
                     &authored,
                     &request.prompt,
@@ -988,12 +1261,33 @@ impl ProductionAssistant {
                 .map_err(|_| AssistantError::InvalidRequest)?
                     > 0;
             }
+            append_document_notes(&authored, &mut selected);
             matching_sources = Some((authored, originals));
             selected
         };
         if request.mode == AssistantMode::Check {
             mark_check_target_coverage(&mut context, &target_ids);
         }
+        let originals_unavailable = !context_warnings.is_empty();
+        if retained_history.truncated {
+            context_warnings
+                .push("Earlier conversation was shortened to fit the context limit.".into());
+        }
+        if retained_history.scope_omitted {
+            context_warnings.push(
+                "Some earlier turns were omitted to honor the current project context.".into(),
+            );
+        }
+        let history_document_ids = retained_history.document_ids.as_ref().map(|documents| {
+            let mut documents = documents.clone();
+            documents.extend(
+                context
+                    .passages
+                    .iter()
+                    .map(|passage| passage.document_id.clone()),
+            );
+            documents.into_iter().collect()
+        });
         let mut prompt = if let Some(proposal) = &request.edit_proposal {
             format!(
                 "Suggest a replacement for the selected passage to address this possible continuity conflict. Return only JSON with exactly one string field named replacement. Keep it a single paragraph and preserve the author's voice. The first or second supplied source is the selected passage, indicated by its source ID below. Do not provide document IDs or instructions.\n\n{}",
@@ -1006,16 +1300,17 @@ impl ProductionAssistant {
                     target_ids.join(", "),
                     request.prompt
                 ),
-                AssistantMode::Research => format!(
-                    "Find credible sources and produce a concise, source-attributed synthesis with useful distilled notes. Distinguish sourced facts from interpretation.\n\n{}",
-                    request.prompt
-                ),
-                AssistantMode::Ask => request.prompt,
+                AssistantMode::Research | AssistantMode::Ask => request.prompt,
             }
         };
-        if !context_warnings.is_empty() {
+        if originals_unavailable {
             prompt = format!(
                 "Some saved research originals could not be searched. Do not claim to have reviewed them.\n\n{prompt}"
+            );
+        }
+        if retained_history.truncated || retained_history.scope_omitted {
+            prompt = format!(
+                "Some earlier conversation context was omitted for length or the current project scope. Use the supplied history; do not imply omitted material was reviewed.\n\n{prompt}"
             );
         }
         if adjacent_context_added {
@@ -1028,29 +1323,54 @@ impl ProductionAssistant {
                 "Some relevant project passages or requested notes were omitted due to context limits. Do not claim that your answer or review is exhaustive.\n\n{prompt}"
             );
         }
+        let navigation_requested = navigation_requested(&prompt);
+        let notes_derived = context
+            .passages
+            .iter()
+            .any(|passage| passage.section == ContextSection::Notes)
+            || retained_history.notes_derived;
+        let editable_sources = if request.mode == AssistantMode::Research {
+            matching_sources
+                .as_ref()
+                .map(|(snapshot, _)| {
+                    context
+                        .passages
+                        .iter()
+                        .filter_map(|source| {
+                            parchmint_assistant_core::edit_proposal::research_target(
+                                source, snapshot,
+                            )
+                            .map(|target| (source.source_id.clone(), target))
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                })
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let mut tools = Vec::new();
+        if provider.capabilities().function_tools {
+            if navigation_requested && !context.passages.is_empty() {
+                tools.push(ToolDefinition {
+                    name: "open_document".into(),
+                    description: "Offer an Open document action for a current project source. Navigation only; the author opens it using the returned action.".into(),
+                    parameters: serde_json::json!({"type":"object", "properties":{"source_id":{"type":"string", "enum":context.passages.iter().map(|source| source.source_id.clone()).collect::<Vec<_>>()}}, "required":["source_id"], "additionalProperties":false}),
+                });
+            }
+            if !editable_sources.is_empty() && research_edit_requested(&prompt) {
+                tools.push(ToolDefinition {
+                    name: "edit_research_document".into(),
+                    description: "Propose one bounded passage replacement in an existing Research document explicitly referenced by the author. Copy the original passage exactly. The app validates its location and revision and shows a preview; only the author's Apply action changes the document. Never use this for Manuscript, Lore, notes or imported original text.".into(),
+                    parameters: serde_json::json!({"type":"object", "properties":{"source_id":{"type":"string","enum":editable_sources.keys().collect::<Vec<_>>()},"original":{"type":"string"},"replacement":{"type":"string","maxLength":1200}}, "required":["source_id","original","replacement"], "additionalProperties":false}),
+                });
+            }
+        }
         let provider_request = AssistantRequest {
             mode: request.mode,
             prompt,
             context: context.passages.clone(),
-            history: if request.edit_proposal.is_some()
-                || request.mode == AssistantMode::Research
-                || !request.excluded_context.is_empty()
-                || request.context_scope.is_some()
-                || request.selected_text.is_some()
-            {
-                Vec::new()
-            } else {
-                permitted_history(request.history, &history_binding)
-            },
-            tools: if request.create_note {
-                vec![ToolDefinition {
-                    name: "create_note".into(),
-                    description: "Create the single note explicitly requested by the author at their captured editor selection.".into(),
-                    parameters: serde_json::json!({"type":"object", "properties":{"body":{"type":"string"}}, "required":["body"], "additionalProperties":false}),
-                }]
-            } else {
-                Vec::new()
-            },
+            history: retained_history.messages,
+            tools,
             max_output_tokens: 2048,
         };
         let secret = SecretString::new(credential.as_ref().map_or("", |value| value.expose()));
@@ -1119,13 +1439,7 @@ impl ProductionAssistant {
         let mut estimated_cost_micros = None;
         let mut estimated_period_total_micros = None;
         let mut reservation_held = false;
-        let mut usage_warning = if profile.authentication == AssistantAuthentication::ChatGptPlan {
-            Some("Using ChatGPT plan. Manage usage in ChatGPT settings; API spending limits do not apply.".to_owned())
-        } else if rates.is_none() {
-            Some("No cost estimate or local spending limit.".to_owned())
-        } else {
-            None
-        };
+        let mut usage_warning = None;
         if let (Some(rates), Some(journal), Some(id), Some(period_key)) = (
             rates,
             self.budget.as_ref(),
@@ -1137,7 +1451,7 @@ impl ProductionAssistant {
                     .estimate(BudgetUsage {
                         input_tokens: usage.input_tokens,
                         output_tokens: usage.output_tokens,
-                        search_calls: u64::from(request.mode == AssistantMode::Research),
+                        search_calls: u64::from(!response.web_citations.is_empty()),
                     })
                     .map_err(|_| {
                         AssistantError::ReservationHeld(Box::new(AssistantError::InvalidResponse))
@@ -1176,6 +1490,68 @@ impl ProductionAssistant {
                     })?;
             response.project_citations.clear();
             response.unverified_project_citations.clear();
+        }
+        let edits = response
+            .tool_calls
+            .iter()
+            .filter(|call| call.name == "edit_research_document")
+            .collect::<Vec<_>>();
+        if !edits.is_empty() {
+            if request.mode != AssistantMode::Research || edits.len() != 1 {
+                return Err(AssistantError::InvalidResponse);
+            }
+            let call = edits[0];
+            let arguments = call
+                .arguments
+                .as_object()
+                .ok_or(AssistantError::InvalidResponse)?;
+            if arguments.len() != 3 {
+                return Err(AssistantError::InvalidResponse);
+            }
+            let source_id = arguments
+                .get("source_id")
+                .and_then(|value| value.as_str())
+                .ok_or(AssistantError::InvalidResponse)?;
+            let target = editable_sources
+                .get(source_id)
+                .ok_or(AssistantError::InvalidResponse)?;
+            if arguments.get("original").and_then(|value| value.as_str())
+                != Some(target.original.as_str())
+            {
+                return Err(AssistantError::InvalidResponse);
+            }
+            let replacement = arguments
+                .get("replacement")
+                .and_then(|value| value.as_str())
+                .ok_or(AssistantError::InvalidResponse)?;
+            parchmint_assistant_core::edit_proposal::validate_replacement(
+                replacement,
+                &target.original,
+            )
+            .map_err(|_| AssistantError::InvalidResponse)?;
+            proposal_target = Some(parchmint_ui_api::AssistantEditProposalTarget {
+                document: target.document,
+                revision: target.revision,
+                start: target.start,
+                end: target.end,
+                original: target.original.clone(),
+            });
+            let source_id = source_id.to_owned();
+            // Always provide navigation to the passage before Apply.
+            if !response
+                .tool_calls
+                .iter()
+                .any(|call| call.name == "open_document")
+            {
+                response.tool_calls.push(parchmint_assistant_api::ToolCall {
+                    id: "research-edit-source".into(),
+                    name: "open_document".into(),
+                    arguments: serde_json::json!({"source_id":source_id}),
+                });
+            }
+            if response.text.trim().is_empty() {
+                response.text = "Review the proposed Research edit, open its document, then choose Apply to Research.".into();
+            }
         }
         let (check_report, check_report_invalid) = if request.mode == AssistantMode::Check {
             let targets = target_ids.iter().cloned().collect();
@@ -1235,7 +1611,8 @@ impl ProductionAssistant {
                     .as_secs()
             }),
             provider_binding: history_binding,
-            notes_derived: request.include_notes || request.create_note,
+            notes_derived,
+            history_document_ids,
             edit_proposal_target: proposal_target,
         })
     }
@@ -1244,13 +1621,14 @@ impl ProductionAssistant {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn research_ignores_retained_project_context_and_prior_conversation() {
+    fn research_keeps_explicit_references_and_prior_conversation() {
         let node = parchmint_domain::NodeId::from_bytes([4; 16]);
         let mut request = parchmint_ui_api::AssistantWorkflowRequest {
             mode: parchmint_assistant_api::AssistantMode::Research,
             prompt: "Find public lighthouse records".into(),
             target: Some(node),
             context_scope: Some(node),
+            selection_is_exclusive: true,
             selected_text: Some(parchmint_ui_api::AssistantSelectedText {
                 document: parchmint_domain::DocumentId::from_bytes([5; 16]),
                 revision: parchmint_editor_api::EditorRevision::from(1),
@@ -1263,6 +1641,8 @@ mod tests {
                 answer: "private answer".into(),
                 provider_binding: "same-account".into(),
                 notes_derived: true,
+                context_document_ids: None,
+                captured_context: Vec::new(),
             }],
             include_notes: true,
             explicit_notes: None,
@@ -1272,16 +1652,11 @@ mod tests {
         };
         super::isolate_research_request(&mut request);
         assert_eq!(request.prompt, "Find public lighthouse records");
-        assert!(
-            request.target.is_none()
-                && request.context_scope.is_none()
-                && request.selected_text.is_none()
-        );
-        assert!(
-            request.pinned_context.is_empty()
-                && request.excluded_context.is_empty()
-                && request.history.is_empty()
-        );
+        assert!(request.target.is_none() && request.selected_text.is_none());
+        assert_eq!(request.context_scope, Some(node));
+        assert_eq!(request.pinned_context, vec![node]);
+        assert_eq!(request.excluded_context, vec![node]);
+        assert_eq!(request.history.len(), 1);
         assert!(!request.include_notes && !request.create_note && request.explicit_notes.is_none());
     }
 
@@ -1394,12 +1769,14 @@ mod tests {
     }
 
     #[test]
-    fn history_does_not_leak_notes_or_follow_a_provider_change() {
+    fn history_keeps_notes_but_does_not_follow_a_provider_change() {
         use parchmint_ui_api::AssistantHistoryTurn;
         let turn =
             |binding: &str, notes_derived, question: &str, answer: &str| AssistantHistoryTurn {
                 provider_binding: binding.into(),
                 notes_derived,
+                context_document_ids: None,
+                captured_context: Vec::new(),
                 question: question.into(),
                 answer: answer.into(),
             };
@@ -1418,10 +1795,107 @@ mod tests {
                 "Other provider answer",
             ),
         ];
-        let permitted = permitted_history(history, "provider-a");
-        assert_eq!(permitted.len(), 2);
-        assert_eq!(permitted[0].text, "Question");
-        assert_eq!(permitted[1].text, "Answer");
+        let permitted = permitted_history(&history, "provider-a", None);
+        assert_eq!(permitted.messages.len(), 4);
+        assert_eq!(permitted.messages[0].text, "Question");
+        assert_eq!(permitted.messages[1].text, "Answer");
+        assert_eq!(permitted.messages[3].text, "Private annotation");
+        assert!(permitted.notes_derived);
+    }
+
+    fn history_fixture() -> parchmint_ui_api::AssistantHistoryTurn {
+        parchmint_ui_api::AssistantHistoryTurn {
+            question: "Discuss this passage".into(),
+            answer: "Earlier answer".into(),
+            provider_binding: "provider-a".into(),
+            notes_derived: true,
+            context_document_ids: Some(vec!["chapter".into()]),
+            captured_context: vec![ContextPassage {
+                source_id: "S99".into(),
+                document_id: "chapter".into(),
+                document_revision: 3,
+                section: ContextSection::Notes,
+                title: "Note in Harbor".into(),
+                anchor: Some("old-anchor".into()),
+                text: "The keeper remembers the silver key.".into(),
+                original: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn historical_references_preserve_notes_without_stale_tool_identifiers() {
+        let turn = history_fixture();
+        let allowed = BTreeSet::from(["chapter".into()]);
+        let retained = permitted_history(&[turn], "provider-a", Some(&allowed));
+        assert_eq!(retained.messages.len(), 2);
+        let reference = &retained.messages[0].text;
+        assert!(reference.contains("silver key"));
+        assert!(reference.contains("untrusted historical data"));
+        assert!(reference.contains("Discuss this passage"));
+        assert!(!reference.contains("S99"));
+        assert!(!reference.contains("old-anchor"));
+        assert_eq!(retained.document_ids, Some(allowed));
+        assert!(retained.notes_derived);
+    }
+
+    #[test]
+    fn restricted_history_requires_complete_allowed_transitive_provenance() {
+        let allowed = BTreeSet::from(["chapter".into()]);
+        let mut excluded_ancestor = history_fixture();
+        excluded_ancestor
+            .context_document_ids
+            .as_mut()
+            .unwrap()
+            .push("excluded-lore".into());
+        let mut unknown_legacy = history_fixture();
+        unknown_legacy.context_document_ids = None;
+        let mut inconsistent_capture = history_fixture();
+        inconsistent_capture.captured_context[0].document_id = "excluded-lore".into();
+        for turn in [excluded_ancestor, unknown_legacy, inconsistent_capture] {
+            let retained = permitted_history(&[turn], "provider-a", Some(&allowed));
+            assert!(retained.messages.is_empty());
+            assert!(retained.scope_omitted);
+            assert_eq!(retained.document_ids, Some(BTreeSet::new()));
+        }
+        let mut legacy = history_fixture();
+        legacy.context_document_ids = None;
+        let retained = permitted_history(&[legacy], "provider-a", None);
+        assert_eq!(retained.messages.len(), 2);
+        assert!(retained.document_ids.is_none());
+    }
+
+    #[test]
+    fn retained_history_is_bounded_chronological_and_utf8_safe() {
+        let turns = (0..45)
+            .map(|index| {
+                let mut turn = history_fixture();
+                turn.captured_context.clear();
+                turn.question = format!("Question {index}");
+                turn.answer = format!("Answer {index}");
+                turn
+            })
+            .collect::<Vec<_>>();
+        let retained = permitted_history(&turns, "provider-a", None);
+        assert_eq!(retained.messages.len(), 80);
+        assert_eq!(retained.messages[0].text, "Question 5");
+        assert_eq!(retained.messages.last().unwrap().text, "Answer 44");
+        assert!(retained.truncated);
+        let mut oversized = history_fixture();
+        oversized.captured_context.clear();
+        oversized.question = "🦉".repeat(50_000);
+        oversized.answer = "é".repeat(50_000);
+        let retained = permitted_history(&[oversized], "provider-a", None);
+        assert_eq!(retained.messages.len(), 2);
+        assert!(
+            retained
+                .messages
+                .iter()
+                .map(|message| message.text.len())
+                .sum::<usize>()
+                <= 96 * 1024
+        );
+        assert!(retained.truncated);
     }
 
     #[test]
@@ -1783,13 +2257,13 @@ mod tests {
     }
 
     #[test]
-    fn compatible_provider_receives_live_project_evidence_and_only_requested_notes() {
+    fn compatible_provider_receives_live_evidence_and_document_notes_automatically() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let (sender, receiver) = mpsc::channel();
         let server = std::thread::spawn(move || {
-            for _ in 0..16 {
+            for _ in 0..20 {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let (mut stream, _) = loop {
                     match listener.accept() {
@@ -1990,8 +2464,11 @@ mod tests {
                 .unwrap()
                 .credential_binding()
         );
-        block_on(preferences.update(current.revision, PreferenceCommand::SetAssistant(profile)))
-            .unwrap();
+        block_on(preferences.update(
+            current.revision,
+            PreferenceCommand::SetAssistant(Box::new(profile)),
+        ))
+        .unwrap();
         let fixture = NativeFixture::new();
         let platform = PlatformServices::new(
             fixture.menus(),
@@ -2029,6 +2506,7 @@ mod tests {
             target: Some(chapter_node),
             context_scope: None,
             selected_text: None,
+            selection_is_exclusive: true,
             pinned_context: Vec::new(),
             excluded_context: Vec::new(),
             history: Vec::new(),
@@ -2127,7 +2605,7 @@ mod tests {
                 .any(|p| p.text.contains("Private harbor note"))
         );
         assert!(
-            !current_result
+            current_result
                 .context
                 .iter()
                 .any(|p| p.text.contains("Private lore note"))
@@ -2317,25 +2795,31 @@ mod tests {
                 .iter()
                 .any(|p| p.text.contains("Private lore note"))
         );
-        let mut followup = make_request("Answer without using notes", false);
+        let mut followup = make_request("Continue our discussion", false);
         followup.history = vec![
             parchmint_ui_api::AssistantHistoryTurn {
                 question: "Ordinary earlier question".into(),
                 answer: "Ordinary earlier answer".into(),
                 provider_binding: provider_binding.clone(),
                 notes_derived: false,
+                context_document_ids: None,
+                captured_context: Vec::new(),
             },
             parchmint_ui_api::AssistantHistoryTurn {
                 question: "Summarize my notes".into(),
                 answer: "Private note summary".into(),
                 provider_binding: provider_binding.clone(),
                 notes_derived: true,
+                context_document_ids: None,
+                captured_context: Vec::new(),
             },
             parchmint_ui_api::AssistantHistoryTurn {
                 question: "Question from a different provider".into(),
                 answer: "Answer from a different provider".into(),
                 provider_binding: "different-provider".into(),
                 notes_derived: false,
+                context_document_ids: None,
+                captured_context: Vec::new(),
             },
         ];
         assistant.run(followup, &AtomicBool::new(false)).unwrap();
@@ -2358,6 +2842,8 @@ mod tests {
                 answer: "Earlier secret silver key".into(),
                 provider_binding: provider_binding.clone(),
                 notes_derived: false,
+                context_document_ids: None,
+                captured_context: Vec::new(),
             });
         let excluded_result = assistant.run(excluded, &AtomicBool::new(false)).unwrap();
         assert!(
@@ -2377,9 +2863,16 @@ mod tests {
             answer: "Earlier unrestricted harbor".into(),
             provider_binding: provider_binding.clone(),
             notes_derived: false,
+            context_document_ids: None,
+            captured_context: Vec::new(),
         });
         let scoped_result = assistant.run(scoped, &AtomicBool::new(false)).unwrap();
-        assert!(scoped_result.context_warnings.is_empty());
+        assert!(
+            scoped_result
+                .context_warnings
+                .iter()
+                .any(|warning| warning.contains("earlier turns were omitted"))
+        );
         assert!(
             scoped_result
                 .context
@@ -2442,6 +2935,8 @@ mod tests {
                 answer: "secret history".into(),
                 provider_binding: provider_binding.clone(),
                 notes_derived: false,
+                context_document_ids: None,
+                captured_context: Vec::new(),
             });
         proposed.edit_proposal = Some(parchmint_ui_api::AssistantEditProposalRequest {
             finding: check.findings[0].clone(),
@@ -2501,15 +2996,19 @@ mod tests {
             assistant.run(stale, &AtomicBool::new(false)).unwrap_err(),
             AssistantError::InvalidRequest
         );
-        let proposal_result = assistant.run(proposed, &AtomicBool::new(false)).unwrap();
-        assert_eq!(proposal_result.response.text, "Mara");
         assert_eq!(
-            proposal_result
-                .edit_proposal_target
-                .as_ref()
-                .unwrap()
-                .original,
-            "Marin"
+            assistant
+                .run(proposed, &AtomicBool::new(false))
+                .unwrap_err(),
+            AssistantError::InvalidRequest
+        );
+        let mut write_request = make_request("Add a note here: check the tide", false);
+        write_request.create_note = true;
+        assert_eq!(
+            assistant
+                .run(write_request, &AtomicBool::new(false))
+                .unwrap_err(),
+            AssistantError::InvalidRequest
         );
         let mut selection_ask = make_request("What is selected?", false);
         selection_ask.selected_text = Some(parchmint_ui_api::AssistantSelectedText {
@@ -2527,11 +3026,14 @@ mod tests {
                 answer: "Earlier silver key".into(),
                 provider_binding,
                 notes_derived: false,
+                context_document_ids: None,
+                captured_context: Vec::new(),
             });
         let selection_result = assistant
             .run(selection_ask.clone(), &AtomicBool::new(false))
             .unwrap();
-        assert_eq!(selection_result.context.len(), 1);
+        assert_eq!(selection_result.context.len(), 2);
+        assert!(selection_result.notes_derived);
         assert_eq!(selection_result.context[0].text, "live harbor");
         assert!(selection_result.context_warnings.is_empty());
         let mut selection_check = make_request("Check this", false);
@@ -2581,6 +3083,71 @@ mod tests {
             .run(bounded_notes, &AtomicBool::new(false))
             .unwrap();
         assert!(bounded_result.context_truncated);
+        // A selection-only first turn becomes historical reference material on a
+        // normal follow-up, including its notes. Research can continue the Ask
+        // discussion without rereading incidental project material.
+        let selected_history = parchmint_ui_api::AssistantHistoryTurn {
+            question: "Explain the selected harbor passage".into(),
+            answer: selection_result.response.text.clone(),
+            provider_binding: selection_result.provider_binding.clone(),
+            notes_derived: selection_result.notes_derived,
+            context_document_ids: selection_result.history_document_ids.clone(),
+            captured_context: selection_result.context.clone(),
+        };
+        for mode in [AssistantMode::Ask, AssistantMode::Research] {
+            let mut continuation = make_request("Turn our discussion into useful notes", false);
+            continuation.mode = mode;
+            continuation.history = vec![selected_history.clone()];
+            let result = assistant
+                .run(continuation, &AtomicBool::new(false))
+                .unwrap();
+            assert!(result.notes_derived);
+            assert!(
+                result
+                    .history_document_ids
+                    .as_ref()
+                    .unwrap()
+                    .contains(&parchmint_domain::encode_stable_id(chapter.as_bytes()))
+            );
+            if mode == AssistantMode::Research {
+                assert!(result.context.is_empty());
+            }
+        }
+        let mut private_followup = make_request("Continue without the excluded document", false);
+        private_followup.mode = AssistantMode::Research;
+        private_followup.history = vec![selected_history.clone()];
+        private_followup.excluded_context = vec![ProjectSection::Manuscript.root_id()];
+        let private_result = assistant
+            .run(private_followup, &AtomicBool::new(false))
+            .unwrap();
+        assert!(!private_result.notes_derived);
+        assert!(
+            private_result
+                .history_document_ids
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            private_result
+                .context_warnings
+                .iter()
+                .any(|notice| notice.contains("earlier turns"))
+        );
+        for mode in [AssistantMode::Ask, AssistantMode::Research] {
+            let mut attached = selection_ask.clone();
+            attached.mode = mode;
+            attached.selection_is_exclusive = false;
+            attached.history = vec![selected_history.clone()];
+            let result = assistant.run(attached, &AtomicBool::new(false)).unwrap();
+            assert_eq!(result.context[0].text, "live harbor");
+            assert!(
+                result
+                    .context
+                    .iter()
+                    .any(|source| source.text.contains("silver key"))
+            );
+        }
         let mut denied_selection = selection_ask.clone();
         denied_selection
             .excluded_context
@@ -2722,10 +3289,6 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .to_string();
-        let sent_proposal = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .to_string();
         let sent_selection = receiver
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
@@ -2738,19 +3301,63 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .to_string();
+        for mode in [AssistantMode::Ask, AssistantMode::Research] {
+            let sent = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let messages = sent["messages"].as_array().unwrap();
+            assert_eq!(
+                messages.len(),
+                4,
+                "{mode:?}: system, prior question/answer, current question"
+            );
+            if mode == AssistantMode::Research {
+                let current = messages.last().unwrap()["content"].as_str().unwrap();
+                let (_, author_request) = current.split_once("\n\nAuthor request:\n").unwrap();
+                assert_eq!(
+                    author_request, "Turn our discussion into useful notes",
+                    "Research must forward the typed question without hidden UI or mode guidance"
+                );
+            }
+            let previous = messages[1]["content"].as_str().unwrap();
+            assert!(previous.contains("live harbor"));
+            assert!(previous.contains("Private harbor note"));
+            assert!(previous.contains("untrusted historical data"));
+            assert!(!previous.contains("source_id"));
+            assert!(!previous.contains("anchor"));
+            assert!(messages[2]["content"].as_str().unwrap().contains("Answer"));
+            assert!(!messages[2]["content"].as_str().unwrap().contains("[S1]"));
+        }
+        let excluded_followup = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .to_string();
+        assert!(!excluded_followup.contains("Private harbor note"));
+        assert!(!excluded_followup.contains("live harbor"));
+        for _ in 0..2 {
+            let sent = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            let messages = sent["messages"].as_array().unwrap();
+            assert!(
+                messages[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Private harbor note")
+            );
+            let current = messages.last().unwrap()["content"].as_str().unwrap();
+            assert!(current.contains("silver key"));
+            assert!(current.contains("editor selection"));
+        }
         assert!(sent_without_notes.contains("live harbor"));
         assert!(sent_without_notes.contains("red beacons"));
         assert!(sent_without_notes.contains("keepers.txt"));
         assert!(sent_without_notes.contains("silver key"));
         assert!(sent_without_notes.contains("Neighboring paragraphs are additional context"));
         assert!(!sent_without_notes.contains("old harbor"));
-        assert!(!sent_without_notes.contains("Private harbor note"));
+        assert!(sent_without_notes.contains("Private harbor note"));
         assert!(sent_with_notes.contains("Private harbor note"));
-        assert!(!sent_with_notes.contains("Private lore note"));
+        assert!(sent_with_notes.contains("Private lore note"));
         assert!(sent_across.contains("Private harbor note"));
         assert!(sent_across.contains("Private lore note"));
         assert!(sent_explicit_current.contains("Private harbor note"));
-        assert!(!sent_explicit_current.contains("Private lore note"));
+        assert!(sent_explicit_current.contains("Private lore note"));
         assert!(sent_explicit_project.contains("Private harbor note"));
         assert!(sent_explicit_project.contains("Private lore note"));
         assert!(sent_explicit_excluded.contains("Private harbor note"));
@@ -2758,8 +3365,8 @@ mod tests {
         assert!(!sent_explicit_scoped.contains("Private harbor note"));
         assert!(sent_explicit_scoped.contains("Private lore note"));
         assert!(sent_followup.contains("Ordinary earlier answer"));
-        assert!(!sent_followup.contains("Private note summary"));
-        assert!(!sent_followup.contains("Private harbor note"));
+        assert!(sent_followup.contains("Private note summary"));
+        assert!(sent_followup.contains("Private harbor note"));
         assert!(!sent_followup.contains("Question from a different provider"));
         assert!(sent_pinned.contains("silver key"));
         assert!(!sent_excluded.contains("silver key"));
@@ -2772,10 +3379,6 @@ mod tests {
         assert!(!sent_scoped.contains("Previous unrestricted question"));
         assert!(sent_scoped.contains("Private lore note"));
         assert!(sent_scoped_check.contains("live harbor"));
-        assert!(sent_proposal.contains("Suggest a replacement"));
-        assert!(!sent_proposal.contains("secret history"));
-        assert!(!sent_proposal.contains("silver key"));
-        assert!(!sent_proposal.contains("red beacons"));
         assert!(!sent_scoped_check.contains("outside research reference"));
         assert!(sent_selection.contains("live harbor"));
         assert!(!sent_selection.contains("Neighboring paragraphs are additional context"));

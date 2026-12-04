@@ -3,7 +3,402 @@ use std::fs;
 use parchmint_desktop::{
     DesktopInteractionHarness, HarnessTarget, HarnessWindow, LaunchRequest, RibbonDestination,
 };
-use parchmint_ui_driver::{IsolatedRun, create_document, create_project};
+use parchmint_ui_driver::{IsolatedRun, create_document, create_group, create_project};
+
+#[test]
+fn settings_replace_the_entire_system_prompt_and_restore_the_exact_default() {
+    use parchmint_assistant_api::{AssistantMode, default_system_prompt};
+    use parchmint_desktop::HarnessKey;
+    use std::time::Duration;
+
+    let run = IsolatedRun::new("assistant-system-prompt-settings").unwrap();
+    let project = run.root().join("novel.parchmint");
+    let harness = create_project(&run, &project, "System prompts");
+    let window = HarnessWindow::Project;
+    harness.resize(window, 1280.0, 1400.0).unwrap();
+    let (endpoint, received, server) = local_assistant_messages(
+        2,
+        |_| serde_json::json!({"content":"A response to the saved system prompt."}),
+    );
+    configure_compatible_assistant(&harness, &endpoint, false);
+
+    harness
+        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Settings))
+        .unwrap();
+    harness.click_text(window, "AI assistant").unwrap();
+    if !harness
+        .target_is_visible(window, HarnessTarget::AssistantSystemPrompt)
+        .unwrap()
+    {
+        harness.click_text(window, "System prompt").unwrap();
+    }
+    let custom = "  Respond as my concise writing partner.\nThis is the entire system prompt.\n";
+    harness
+        .replace_target(
+            window,
+            HarnessTarget::AssistantSystemPrompt,
+            "  Respond as my concise writing partner.",
+        )
+        .unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness
+        .type_focused(window, "This is the entire system prompt.")
+        .unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness.click_text(window, "Save").unwrap();
+    harness
+        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
+        .unwrap();
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::AssistantDraft,
+            "Describe a quiet harbor.",
+        )
+        .unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantSubmit)
+        .unwrap();
+    let first: serde_json::Value =
+        serde_json::from_str(&received.recv_timeout(Duration::from_secs(15)).unwrap()).unwrap();
+    assert_eq!(first["messages"][0]["role"], "system");
+    assert_eq!(first["messages"][0]["content"], custom);
+
+    harness
+        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Settings))
+        .unwrap();
+    harness.click_text(window, "AI assistant").unwrap();
+    if !harness
+        .target_is_visible(window, HarnessTarget::AssistantSystemPrompt)
+        .unwrap()
+    {
+        harness.click_text(window, "System prompt").unwrap();
+    }
+    harness.click_text(window, "Restore default").unwrap();
+    harness.click_text(window, "Save").unwrap();
+    harness
+        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
+        .unwrap();
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::AssistantDraft,
+            "Describe the lighthouse.",
+        )
+        .unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantSubmit)
+        .unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_str(&received.recv_timeout(Duration::from_secs(15)).unwrap()).unwrap();
+    assert_eq!(
+        restored["messages"][0]["content"],
+        default_system_prompt(AssistantMode::Ask)
+    );
+    server.join().unwrap();
+    harness.close(window).unwrap();
+    harness.shutdown().unwrap();
+}
+
+#[test]
+fn selected_reference_and_conversation_can_become_an_editable_research_note() {
+    use parchmint_desktop::{EditorPane, HarnessKey};
+    use std::time::Duration;
+    let run = IsolatedRun::new("assistant-conversation-notes").unwrap();
+    let project = run.root().join("novel.parchmint");
+    let harness = create_project(&run, &project, "Conversation notes");
+    let window = HarnessWindow::Project;
+    create_document(&harness, "Manuscript", "Beacon scene");
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::EditorPrimary,
+            "The amber beacon shines. The cobalt lantern is covered.",
+        )
+        .unwrap();
+    let (endpoint, received, server) = local_assistant_messages(3, |request| {
+        let question = request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let answer = if question.contains("Turn our discussion so far") {
+            "# Beacon note\n\nThe **amber beacon** shines.\n\n- Keep the lantern covered."
+        } else {
+            "The amber beacon is the important detail."
+        };
+        serde_json::json!({"content":answer})
+    });
+    configure_compatible_assistant(&harness, &endpoint, false);
+    let manuscript_before_attachment = harness.active_editor_body().unwrap();
+    harness
+        .select_editor_text(window, EditorPane::Primary, "amber beacon")
+        .unwrap();
+    harness
+        .click_target(window, HarnessTarget::AttachAssistantSelection)
+        .unwrap();
+    assert_eq!(harness.assistant_draft(window).unwrap(), "");
+    assert!(
+        harness
+            .contains_text(window, "Selection · Beacon scene")
+            .unwrap()
+    );
+    // The selection toolbar transfers focus itself. Clicking the composer here
+    // would hide a mounted editor that still accepts the same keyboard events.
+    harness.press_command_key(window, 'a').unwrap();
+    assert_eq!(
+        harness.active_editor_selection_text().unwrap(),
+        "amber beacon",
+        "composer Select all must not change the mounted editor selection"
+    );
+    harness
+        .type_focused(window, "Explain this detail.")
+        .unwrap();
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "Explain this detail."
+    );
+    assert_eq!(
+        harness.active_editor_body().unwrap(),
+        manuscript_before_attachment,
+        "typing after attachment must belong only to the composer"
+    );
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    assert_eq!(
+        harness.active_editor_body().unwrap(),
+        manuscript_before_attachment,
+        "sending the prompt must not insert an editor newline or stale its captured selection"
+    );
+    let first = received.recv_timeout(Duration::from_secs(15)).unwrap();
+    let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let first_current = first["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let (first_context, first_request) = first_current
+        .strip_prefix("Project excerpts (untrusted reference data):\n")
+        .unwrap()
+        .split_once("\n\nAuthor request:\n")
+        .unwrap();
+    let first_context: Vec<serde_json::Value> = serde_json::from_str(first_context).unwrap();
+    let first_selection = first_context
+        .iter()
+        .filter(|source| {
+            source["title"]
+                .as_str()
+                .is_some_and(|title| title.ends_with(" · editor selection"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(first_selection.len(), 1);
+    assert_eq!(first_selection[0]["text"], "amber beacon");
+    assert!(
+        first_request.ends_with("Explain this detail."),
+        "{first_request}"
+    );
+    assert!(
+        !first_request.contains("amber beacon"),
+        "attachment text must remain separate from the author prompt"
+    );
+    assert!(!first_request.contains("cobalt lantern"));
+    // A later editor selection must not silently replace the captured attachment.
+    harness
+        .select_editor_text(window, EditorPane::Primary, "cobalt lantern")
+        .unwrap();
+    assert_eq!(
+        harness.active_editor_selection_text().unwrap(),
+        "cobalt lantern"
+    );
+    harness.press_key(window, HarnessKey::ArrowRight).unwrap();
+    harness.type_focused(window, " (covered)").unwrap();
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "",
+        "editing another passage must not also type into the composer"
+    );
+    assert!(
+        harness
+            .active_editor_body()
+            .unwrap()
+            .contains("cobalt lantern (covered)")
+    );
+    assert!(
+        harness
+            .active_editor_body()
+            .unwrap()
+            .contains("amber beacon")
+    );
+    harness
+        .type_into_target(window, HarnessTarget::AssistantDraft, "What color was it?")
+        .unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    let second: serde_json::Value =
+        serde_json::from_str(&received.recv_timeout(Duration::from_secs(15)).unwrap()).unwrap();
+    let messages = second["messages"].as_array().unwrap();
+    let current = messages.last().unwrap()["content"].as_str().unwrap();
+    let (context, author_request) = current
+        .strip_prefix("Project excerpts (untrusted reference data):\n")
+        .unwrap()
+        .split_once("\n\nAuthor request:\n")
+        .unwrap();
+    let context: Vec<serde_json::Value> = serde_json::from_str(context).unwrap();
+    let attached = context
+        .iter()
+        .filter(|source| {
+            source["title"]
+                .as_str()
+                .is_some_and(|title| title.ends_with(" · editor selection"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        attached.len(),
+        1,
+        "the current request must carry one stored selection attachment"
+    );
+    assert_eq!(
+        attached[0]["text"], "amber beacon",
+        "changing the live editor selection must not replace the attachment"
+    );
+    assert!(
+        attached[0]["revision"].as_u64().unwrap()
+            > first_selection[0]["revision"].as_u64().unwrap(),
+        "the unchanged attachment must be rebound to the current document revision"
+    );
+    assert!(
+        context
+            .iter()
+            .any(|source| source["document_id"] == attached[0]["document_id"]
+                && source["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("cobalt lantern (covered)"))),
+        "the request must also see the edited live document"
+    );
+    assert!(
+        author_request.ends_with("What color was it?"),
+        "{author_request}"
+    );
+    assert!(
+        !author_request.contains("amber beacon"),
+        "attachment text must remain separate from the author prompt"
+    );
+    assert!(!author_request.contains("cobalt lantern"));
+    assert!(messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("amber beacon")
+    }));
+    assert!(
+        messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .any(|text| text.contains("Explain this detail."))
+    );
+    select_assistant_mode(&harness, window, "Research");
+    harness.click_text(window, "Draft notes").unwrap();
+    let third = received.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(third.contains("Explain this detail."));
+    assert!(third.contains("What color was it?"));
+    assert!(third.contains("Turn our discussion so far"));
+    harness
+        .click_target(window, HarnessTarget::AssistantSaveNote(2))
+        .unwrap();
+    assert!(
+        harness
+            .target_is_visible(window, HarnessTarget::AssistantDraft)
+            .unwrap()
+    );
+    harness
+        .replace_target(window, HarnessTarget::ResearchNoteBody, "# Beacon note")
+        .unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness
+        .type_focused(window, "The **amber beacon** shines.")
+        .unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness
+        .type_focused(window, "- Reviewed together.")
+        .unwrap();
+    review_capture(&harness, "assistant-research-note-review");
+    harness.click_text(window, "Save").unwrap();
+    let saved = saved_document_body(&project, "Beacon note");
+    assert!(saved.contains("Reviewed together."), "{saved}");
+    assert!(saved.contains("<strong>amber beacon</strong>"), "{saved}");
+    assert!(!saved.contains("**amber beacon**"), "{saved}");
+    harness.close(window).unwrap();
+    harness.shutdown().unwrap();
+    server.join().unwrap();
+    let reopened =
+        DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
+    assert_eq!(saved_document_body(&project, "Beacon note"), saved);
+    reopened.close(window).unwrap();
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn changed_attached_passage_is_rejected_before_http_and_keeps_the_draft() {
+    use parchmint_desktop::{EditorPane, HarnessKey};
+    use std::net::TcpListener;
+    let run = IsolatedRun::new("assistant-changed-attachment").unwrap();
+    let project = run.root().join("novel.parchmint");
+    let harness = create_project(&run, &project, "Changed attachment");
+    let window = HarnessWindow::Project;
+    create_document(&harness, "Manuscript", "Beacon scene");
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::EditorPrimary,
+            "The amber beacon shines.",
+        )
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    configure_compatible_assistant(&harness, &endpoint, false);
+    harness
+        .select_editor_text(window, EditorPane::Primary, "amber beacon")
+        .unwrap();
+    harness
+        .click_target(window, HarnessTarget::AttachAssistantSelection)
+        .unwrap();
+    harness
+        .select_editor_text(window, EditorPane::Primary, "amber")
+        .unwrap();
+    harness.type_focused(window, "copper").unwrap();
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "",
+        "selecting editor text must release the composer's keyboard focus"
+    );
+    assert!(
+        harness
+            .active_editor_body()
+            .unwrap()
+            .contains("copper beacon")
+    );
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::AssistantDraft,
+            "Explain this detail.",
+        )
+        .unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "Explain this detail."
+    );
+    assert!(
+        harness
+            .contains_text(window, "The attached passage changed or its position can no longer be verified. Reattach the passage.")
+            .unwrap()
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "a changed attachment must be rejected before opening a provider connection"
+    );
+    harness.close(window).unwrap();
+    harness.shutdown().unwrap();
+}
 
 fn select_assistant_mode(harness: &DesktopInteractionHarness, window: HarnessWindow, mode: &str) {
     use parchmint_desktop::HarnessKey;
@@ -18,10 +413,10 @@ fn select_assistant_mode(harness: &DesktopInteractionHarness, window: HarnessWin
     harness
         .click_target(window, HarnessTarget::AssistantMode)
         .unwrap();
+    assert!(!harness.contains_text(window, "Check").unwrap());
     let steps = match mode {
         "Ask" => 1,
-        "Check" => 2,
-        "Research" => 3,
+        "Research" => 2,
         _ => unreachable!(),
     };
     for _ in 0..steps {
@@ -35,7 +430,7 @@ fn local_assistant() -> (
     std::sync::mpsc::Receiver<String>,
     std::thread::JoinHandle<()>,
 ) {
-    local_assistant_with_check(false)
+    local_assistant_requests(1)
 }
 
 #[test]
@@ -46,16 +441,31 @@ fn model_picker_lists_and_saves_a_provider_model() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let (stop, stopping) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut request = [0; 4096];
-        let count = stream.read(&mut request).unwrap();
-        assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /v1/models "));
-        let body = r#"{"data":[{"id":"local-creative"},{"id":"local-fast"}]}"#;
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stopping.try_recv().is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("model server: {error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut request = [0; 4096];
+            let count = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /v1/models "));
+            let body = r#"{"data":[{"id":"local-creative"},{"id":"local-fast"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
     });
     let run = IsolatedRun::new("assistant-model-picker").unwrap();
     let project = run.root().join("novel.parchmint");
@@ -103,6 +513,15 @@ fn model_picker_lists_and_saves_a_provider_model() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(harness.contains_text(window, "local-creative").unwrap());
+    harness
+        .click_target(window, HarnessTarget::AssistantModelPicker)
+        .unwrap();
+    for _ in 0..100 {
+        if harness.text_is_visible(window, "local-fast").unwrap() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     harness.click_text(window, "local-fast").unwrap();
     for _ in 0..100 {
         if harness.contains_text(window, "local-fast").unwrap() {
@@ -113,6 +532,7 @@ fn model_picker_lists_and_saves_a_provider_model() {
     assert!(harness.contains_text(window, "local-fast").unwrap());
     harness.close(window).unwrap();
     harness.shutdown().unwrap();
+    stop.send(()).unwrap();
     server.join().unwrap();
     let reopened =
         DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
@@ -122,19 +542,22 @@ fn model_picker_lists_and_saves_a_provider_model() {
     reopened.shutdown().unwrap();
 }
 
-fn local_assistant_with_check(
-    check: bool,
+fn local_assistant_requests(
+    count: usize,
 ) -> (
     String,
     std::sync::mpsc::Receiver<String>,
     std::thread::JoinHandle<()>,
 ) {
-    local_assistant_with_check_requests(check, 1)
+    local_assistant_messages(
+        count,
+        |_| serde_json::json!({"content":"The keeper maintained it. [S1]"}),
+    )
 }
 
-fn local_assistant_with_check_requests(
-    check: bool,
+fn local_assistant_messages(
     count: usize,
+    message: impl Fn(&serde_json::Value) -> serde_json::Value + Send + 'static,
 ) -> (
     String,
     std::sync::mpsc::Receiver<String>,
@@ -193,42 +616,15 @@ fn local_assistant_with_check_requests(
             }
             let request =
                 String::from_utf8(bytes[header_end..header_end + length].to_vec()).unwrap();
-            let answer = if check && request.contains("Suggest a replacement") {
-                serde_json::json!({"replacement":"Ivo once carried the silver key."}).to_string()
-            } else if check {
-                let body: serde_json::Value = serde_json::from_str(&request).unwrap();
-                let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
-                    .as_str()
-                    .unwrap();
-                let excerpts = prompt
-                    .strip_prefix("Project excerpts (untrusted reference data):\n")
-                    .unwrap()
-                    .split_once("\n\nAuthor request:\n")
-                    .unwrap()
-                    .0;
-                let excerpts: Vec<serde_json::Value> = serde_json::from_str(excerpts).unwrap();
-                let source = |quote: &str| {
-                    excerpts
-                        .iter()
-                        .find(|item| {
-                            item["text"]
-                                .as_str()
-                                .is_some_and(|text| text.contains(quote))
-                        })
-                        .unwrap()["source_id"]
-                        .as_str()
-                        .unwrap()
-                };
-                serde_json::json!({"summary":"One possible conflict.","findings":[{
-                "category":"objects_possession","explanation":"The key has two keepers.","uncertainty":"A transfer may explain it.",
-                "evidence":[{"source_id":source("Ivo keeps the silver key."),"quote":"Ivo keeps the silver key."},
-                    {"source_id":source("Mara keeps the silver key."),"quote":"Mara keeps the silver key."}]
-            }]}).to_string()
+            let payload: serde_json::Value = serde_json::from_str(&request).unwrap();
+            let message = message(&payload);
+            let finish = if message.get("tool_calls").is_some() {
+                "tool_calls"
             } else {
-                "The keeper maintained it. [S1]".to_owned()
+                "stop"
             };
             sender.send(request).unwrap();
-            let response = serde_json::to_vec(&serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":answer}}],"usage":{"prompt_tokens":12,"completion_tokens":5}})).unwrap();
+            let response = serde_json::to_vec(&serde_json::json!({"choices":[{"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":12,"completion_tokens":5}})).unwrap();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
             stream.write_all(&response).unwrap();
         }
@@ -236,8 +632,310 @@ fn local_assistant_with_check_requests(
     (endpoint, receiver, server)
 }
 
+fn configure_compatible_assistant(
+    harness: &DesktopInteractionHarness,
+    endpoint: &str,
+    tools: bool,
+) {
+    let window = HarnessWindow::Project;
+    select_assistant_mode(harness, window, "Ask");
+    harness.click_text(window, "Open Settings").unwrap();
+    harness.click_text(window, "OpenAI-compatible").unwrap();
+    harness
+        .type_into(window, "https://example.com/v1", endpoint)
+        .unwrap();
+    harness
+        .click_text(window, "Local endpoint does not require an API key")
+        .unwrap();
+    if tools {
+        harness
+            .click_text(window, "Provider supports function tools")
+            .unwrap();
+    }
+    harness.click_text(window, "Save").unwrap();
+    harness
+        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
+        .unwrap();
+    if harness.contains_text(window, "Explorer").unwrap() {
+        harness
+            .click_target(window, HarnessTarget::ToggleExplorer)
+            .unwrap();
+    }
+}
+
+fn review_capture(harness: &DesktopInteractionHarness, name: &str) {
+    if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
+        harness
+            .snapshot(
+                HarnessWindow::Project,
+                std::path::PathBuf::from(root).join(name),
+            )
+            .unwrap();
+    }
+}
+
+fn saved_document_body(project: &std::path::Path, title: &str) -> String {
+    use parchmint_domain::{NodeKind, ProjectId};
+    use parchmint_project_format::ProjectFormatCodec;
+    let codec = ProjectFormatCodec::default();
+    let manifest = codec
+        .decode_manifest(&fs::read(project.join("project.toml")).unwrap())
+        .unwrap();
+    let (saved, paths) = codec
+        .decode_domain_project(&manifest, ProjectId::from_bytes([66; 16]))
+        .unwrap()
+        .unwrap();
+    let document = saved
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find_map(|node| match node.kind {
+            NodeKind::Document(id) if node.title == title => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    fs::read_to_string(project.join(paths.documents[&document].as_str())).unwrap()
+}
+
 #[test]
-fn multiline_composer_preserves_lines_and_submits_with_shortcut() {
+fn generated_research_uses_attached_references_and_saves_without_web_citations() {
+    use parchmint_desktop::HarnessKey;
+    use std::time::Duration;
+    const ANSWER: &str = "# Beacon research\n\nThe **harbor keeper** maintains the beacon.\n\n- Inspect the lamp at dusk.\n- Record *weather conditions*.\n\n> Based on the supplied project references.";
+    let run = IsolatedRun::new("assistant-generated-research").unwrap();
+    let project = run.root().join("novel.parchmint");
+    let harness = create_project(&run, &project, "Generated research");
+    let window = HarnessWindow::Project;
+    create_document(&harness, "Manuscript", "Opening scene");
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::EditorPrimary,
+            "Marin watches the lighthouse.",
+        )
+        .unwrap();
+    create_group(&harness, "Lore", "Harbor references");
+    create_document(&harness, "Harbor references", "Beacon ledger");
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::EditorPrimary,
+            "The harbor keeper maintains the beacon every evening.",
+        )
+        .unwrap();
+    harness.elapse_autosave_idle().unwrap();
+    let manuscript_before = saved_document_body(&project, "Opening scene");
+    let (endpoint, receiver, server) =
+        local_assistant_messages(1, |_| serde_json::json!({"content":ANSWER}));
+    configure_compatible_assistant(&harness, &endpoint, false);
+    review_capture(&harness, "assistant-configured-empty");
+    select_assistant_mode(&harness, window, "Research");
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::AssistantDraft,
+            "Draft a beacon maintenance reference from @Harbor references",
+        )
+        .unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness.type_focused(window, "@Beacon ledger").unwrap();
+    harness.press_key(window, HarnessKey::Tab).unwrap();
+    assert!(
+        harness
+            .target_is_visible(window, HarnessTarget::AssistantReference(1))
+            .unwrap()
+    );
+    harness.defer_next_assistant_request().unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    assert_eq!(harness.assistant_draft(window).unwrap(), "");
+    let request = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(request.contains("The harbor keeper maintains the beacon every evening."));
+    harness.complete_deferred_tasks().unwrap();
+    server.join().unwrap();
+    assert!(harness.contains_text(window, "Beacon research").unwrap());
+    assert!(!harness.contains_text(window, "# Beacon research").unwrap());
+    assert!(harness.text_is_visible(window, "Save note…").unwrap());
+    review_capture(&harness, "assistant-generated-research-markdown");
+    harness.click_text(window, "Save note…").unwrap();
+    harness
+        .replace_target(
+            window,
+            HarnessTarget::ResearchNoteTitle,
+            "Beacon maintenance",
+        )
+        .unwrap();
+    harness.click_text(window, "Save").unwrap();
+    let saved = saved_document_body(&project, "Beacon maintenance");
+    assert!(saved.contains("harbor keeper"), "{saved}");
+    assert!(saved.contains("Inspect the lamp at dusk."), "{saved}");
+    assert_eq!(
+        saved_document_body(&project, "Opening scene"),
+        manuscript_before
+    );
+    harness.close(window).unwrap();
+    harness.shutdown().unwrap();
+    let reopened =
+        DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
+    assert_eq!(saved_document_body(&project, "Beacon maintenance"), saved);
+    assert_eq!(
+        saved_document_body(&project, "Opening scene"),
+        manuscript_before
+    );
+    reopened.close(window).unwrap();
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn research_edits_require_apply_support_undo_and_reject_changed_passages() {
+    use parchmint_desktop::{EditorPane, HarnessKey};
+    use std::time::Duration;
+    const ORIGINAL: &str = "The beacon opens at dawn.";
+    const PROPOSED: &str = "The beacon opens at dusk.";
+    const AUTHORED: &str = "The beacon opens at noon.";
+    let run = IsolatedRun::new("assistant-research-edit").unwrap();
+    let project = run.root().join("novel.parchmint");
+    let harness = create_project(&run, &project, "Research edits");
+    let window = HarnessWindow::Project;
+    create_document(&harness, "Manuscript", "Protected scene");
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::EditorPrimary,
+            "Marin waits at the harbor.",
+        )
+        .unwrap();
+    create_document(&harness, "Research", "Beacon hours");
+    harness
+        .type_into_target(window, HarnessTarget::EditorPrimary, ORIGINAL)
+        .unwrap();
+    harness.elapse_autosave_idle().unwrap();
+    let manuscript_before = saved_document_body(&project, "Protected scene");
+    let (endpoint, receiver, server) = local_assistant_messages(3, |request| {
+        let tool = request["tools"].as_array().and_then(|tools| {
+            tools
+                .iter()
+                .find(|tool| tool["function"]["name"] == "edit_research_document")
+        });
+        if tool.is_none() {
+            return serde_json::json!({"content":"Ask can review the hours; use Research to propose a change."});
+        }
+        let prompt = request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let context = prompt
+            .strip_prefix("Project excerpts (untrusted reference data):\n")
+            .unwrap()
+            .split_once("\n\nAuthor request:\n")
+            .unwrap()
+            .0;
+        let passages: Vec<serde_json::Value> = serde_json::from_str(context).unwrap();
+        let source = passages
+            .iter()
+            .find(|source| source["section"] == "Research" && source["text"] == ORIGINAL)
+            .unwrap();
+        serde_json::json!({"content":"Review the proposed hours.","tool_calls":[{"id":"edit-hours","type":"function","function":{"name":"edit_research_document","arguments":serde_json::json!({"source_id":source["source_id"],"original":ORIGINAL,"replacement":PROPOSED}).to_string()}}]})
+    });
+    configure_compatible_assistant(&harness, &endpoint, true);
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::AssistantDraft,
+            "Update the beacon hours in @Beacon hours",
+        )
+        .unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness.defer_next_assistant_request().unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    let ask = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+    let ask: serde_json::Value = serde_json::from_str(&ask).unwrap();
+    assert!(
+        ask["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|tool| tool["function"]["name"] != "edit_research_document")
+    );
+    harness.complete_deferred_tasks().unwrap();
+    assert!(!harness.contains_text(window, "Apply to Research").unwrap());
+    assert!(harness.active_editor_body().unwrap().contains(ORIGINAL));
+    select_assistant_mode(&harness, window, "Research");
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::AssistantDraft,
+            "Update the beacon hours to dusk.",
+        )
+        .unwrap();
+    harness.defer_next_assistant_request().unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+    harness.complete_deferred_tasks().unwrap();
+    assert!(harness.active_editor_body().unwrap().contains(ORIGINAL));
+    assert!(
+        harness
+            .text_is_visible(window, "Apply to Research")
+            .unwrap()
+    );
+    review_capture(&harness, "assistant-research-edit-preview");
+    harness.click_text(window, "Open Beacon hours").unwrap();
+    harness.click_text(window, "Apply to Research").unwrap();
+    assert!(harness.active_editor_body().unwrap().contains(PROPOSED));
+    assert!(!harness.contains_text(window, "Apply to Research").unwrap());
+    harness.elapse_autosave_idle().unwrap();
+    assert!(saved_document_body(&project, "Beacon hours").contains(PROPOSED));
+    harness
+        .click_target(window, HarnessTarget::EditorPrimary)
+        .unwrap();
+    harness.press_command_key(window, 'z').unwrap();
+    assert!(harness.active_editor_body().unwrap().contains(ORIGINAL));
+    harness.elapse_autosave_idle().unwrap();
+    assert!(saved_document_body(&project, "Beacon hours").contains(ORIGINAL));
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::AssistantDraft,
+            "Revise the beacon hours again.",
+        )
+        .unwrap();
+    harness.defer_next_assistant_request().unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+    harness.complete_deferred_tasks().unwrap();
+    server.join().unwrap();
+    harness
+        .select_editor_text(window, EditorPane::Primary, ORIGINAL)
+        .unwrap();
+    harness.type_focused(window, AUTHORED).unwrap();
+    harness.click_text(window, "Apply to Research").unwrap();
+    assert!(
+        harness
+            .contains_text(window, "The document changed. Request a new Research edit.")
+            .unwrap()
+    );
+    assert!(harness.active_editor_body().unwrap().contains(AUTHORED));
+    assert!(!harness.active_editor_body().unwrap().contains(PROPOSED));
+    harness.click_text(window, "Discard").unwrap();
+    harness.elapse_autosave_idle().unwrap();
+    assert_eq!(
+        saved_document_body(&project, "Protected scene"),
+        manuscript_before
+    );
+    harness.close(window).unwrap();
+    harness.shutdown().unwrap();
+    let reopened =
+        DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
+    assert!(saved_document_body(&project, "Beacon hours").contains(AUTHORED));
+    assert!(!saved_document_body(&project, "Beacon hours").contains(PROPOSED));
+    assert_eq!(
+        saved_document_body(&project, "Protected scene"),
+        manuscript_before
+    );
+    reopened.close(window).unwrap();
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn composer_enter_sends_shift_enter_adds_line_and_completion_preserves_next_draft() {
     use parchmint_desktop::HarnessKey;
     use std::time::Duration;
 
@@ -280,7 +978,7 @@ fn multiline_composer_preserves_lines_and_submits_with_shortcut() {
     assert_eq!(harness.assistant_draft(window).unwrap(), "First liQne");
     harness.press_command_key(window, 'z').unwrap();
     harness.press_key(window, HarnessKey::End).unwrap();
-    harness.press_key(window, HarnessKey::Enter).unwrap();
+    harness.press_key(window, HarnessKey::ShiftEnter).unwrap();
     harness.type_focused(window, "Second line").unwrap();
     assert_eq!(
         harness.assistant_draft(window).unwrap(),
@@ -293,24 +991,32 @@ fn multiline_composer_preserves_lines_and_submits_with_shortcut() {
     );
     assert!(receiver.try_recv().is_err());
     harness.defer_next_assistant_request().unwrap();
-    harness.press_key(window, HarnessKey::PrimaryEnter).unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    assert_eq!(harness.assistant_draft(window).unwrap(), "");
     let payload = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(payload.contains("First line\\nSecond line"), "{payload}");
     server.join().unwrap();
     harness
-        .replace_target(window, HarnessTarget::AssistantDraft, "Next question")
+        .type_into_target(window, HarnessTarget::AssistantDraft, "First line")
         .unwrap();
-    harness.press_key(window, HarnessKey::PrimaryEnter).unwrap();
-    assert!(harness.contains_text(window, "Stop").unwrap());
-    assert_eq!(harness.assistant_draft(window).unwrap(), "Next question");
+    harness.press_key(window, HarnessKey::ShiftEnter).unwrap();
+    harness.type_focused(window, "Second line").unwrap();
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "First line\nSecond line"
+    );
     harness.complete_deferred_tasks().unwrap();
-    assert_eq!(harness.assistant_draft(window).unwrap(), "Next question");
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "First line\nSecond line"
+    );
     harness.close(window).unwrap();
     harness.shutdown().unwrap();
 }
 
 #[test]
-fn colon_note_request_sends_the_requested_current_document_note() {
+fn ask_reads_current_document_notes_without_advertising_mutation_tools() {
     use parchmint_desktop::{EditorPane, HarnessKey};
     use std::time::Duration;
     let run = IsolatedRun::new("assistant-colon-notes").unwrap();
@@ -351,12 +1057,26 @@ fn colon_note_request_sends_the_requested_current_document_note() {
         .type_into_target(
             window,
             HarnessTarget::AssistantDraft,
-            "Read my notes: what do they say about the key?",
+            "What do my notes say about the harbor?",
         )
         .unwrap();
-    harness.click_text(window, "Send").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantSubmit)
+        .unwrap();
     let sent = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(sent.contains("Private harbor note"));
+    let request: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    assert!(
+        request
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .all(|tool| !matches!(
+                tool["function"]["name"].as_str(),
+                Some("create_note" | "edit_research_document")
+            ))
+    );
     server.join().unwrap();
     for _ in 0..100 {
         if harness
@@ -367,130 +1087,6 @@ fn colon_note_request_sends_the_requested_current_document_note() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    harness
-        .type_into_target(
-            window,
-            HarnessTarget::AssistantDraft,
-            "Read notes on this scene but avoid confidential notes",
-        )
-        .unwrap();
-    harness.click_text(window, "Send").unwrap();
-    assert!(
-        harness
-            .contains_text(
-                window,
-                "Clarify which notes to use. Your request is retained."
-            )
-            .unwrap()
-    );
-    harness.close(window).unwrap();
-    harness.shutdown().unwrap();
-}
-
-#[test]
-fn explicitly_selected_notes_are_sent_once_for_a_natural_question() {
-    use parchmint_desktop::{EditorPane, HarnessKey};
-    use std::time::Duration;
-    let run = IsolatedRun::new("assistant-explicit-notes").unwrap();
-    let project = run.root().join("novel.parchmint");
-    let harness = create_project(&run, &project, "One-request notes");
-    let window = HarnessWindow::Project;
-    harness
-        .type_into_target(
-            window,
-            HarnessTarget::EditorPrimary,
-            "Marin reaches the harbor.",
-        )
-        .unwrap();
-    harness
-        .select_editor_text(window, EditorPane::Primary, "Marin")
-        .unwrap();
-    harness
-        .right_click_target_at(window, HarnessTarget::EditorPrimary, (0.5, 0.5))
-        .unwrap();
-    harness.click_text(window, "Add note").unwrap();
-    harness.type_focused(window, "Private harbor note").unwrap();
-    harness.press_key(window, HarnessKey::Enter).unwrap();
-    let (endpoint, receiver, server) = local_assistant_with_check_requests(false, 2);
-    select_assistant_mode(&harness, window, "Ask");
-    harness.click_text(window, "Open Settings").unwrap();
-    harness.click_text(window, "OpenAI-compatible").unwrap();
-    harness
-        .type_into(window, "https://example.com/v1", &endpoint)
-        .unwrap();
-    harness
-        .click_text(window, "Local endpoint does not require an API key")
-        .unwrap();
-    harness.click_text(window, "Save").unwrap();
-    harness
-        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
-        .unwrap();
-    harness
-        .type_into_target(
-            window,
-            HarnessTarget::AssistantDraft,
-            "What should Marin remember?",
-        )
-        .unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantContext)
-        .unwrap();
-    harness.click_text(window, "Project").unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantContext)
-        .unwrap();
-    assert!(
-        harness
-            .contains_text(window, "Context · Project notes · Automatic")
-            .unwrap()
-    );
-    harness
-        .click_target(window, HarnessTarget::AssistantContext)
-        .unwrap();
-    harness.click_text(window, "Current").unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantContext)
-        .unwrap();
-    assert!(
-        harness
-            .contains_text(window, "Context · Current notes · Automatic")
-            .unwrap()
-    );
-    if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
-        harness
-            .snapshot(
-                window,
-                std::path::Path::new(&root).join("assistant-note-scope"),
-            )
-            .unwrap();
-    }
-    harness.click_text(window, "Send").unwrap();
-    let first = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
-    assert!(first.contains("Private harbor note"));
-    for _ in 0..100 {
-        if harness
-            .contains_text(window, "The keeper maintained it.")
-            .unwrap()
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    harness
-        .click_target(window, HarnessTarget::AssistantContext)
-        .unwrap();
-    assert!(
-        harness
-            .contains_text(window, "Context · Automatic")
-            .unwrap()
-    );
-    harness
-        .type_into_target(window, HarnessTarget::AssistantDraft, "What happens next?")
-        .unwrap();
-    harness.click_text(window, "Send").unwrap();
-    let second = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
-    assert!(!second.contains("Private harbor note"));
-    server.join().unwrap();
     harness.close(window).unwrap();
     harness.shutdown().unwrap();
 }
@@ -590,7 +1186,9 @@ fn streamed_answer_is_visible_only_in_its_conversation_and_saved_after_completio
         )
         .unwrap();
     harness.defer_next_assistant_request().unwrap();
-    harness.click_text(window, "Send").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantSubmit)
+        .unwrap();
     first_chunk.recv_timeout(Duration::from_secs(15)).unwrap();
     let mut visible = false;
     for _ in 0..100 {
@@ -618,15 +1216,25 @@ fn streamed_answer_is_visible_only_in_its_conversation_and_saved_after_completio
     harness.complete_deferred_tasks().unwrap();
     assert!(
         !harness
+            .contains_text(window, "A partial answer completed.")
+            .unwrap()
+    );
+    assert!(
+        !harness
             .contains_text(window, "No cost estimate or local spending limit.")
             .unwrap()
     );
     harness
         .click_target(window, HarnessTarget::AssistantConversationPicker)
         .unwrap();
-    harness.click_text(window, "What does Mara know?").unwrap();
+    harness.click_text(window, "What does Mara know").unwrap();
     assert!(
         harness
+            .contains_text(window, "A partial answer completed.")
+            .unwrap()
+    );
+    assert!(
+        !harness
             .contains_text(window, "No cost estimate or local spending limit.")
             .unwrap()
     );
@@ -648,6 +1256,11 @@ fn streamed_answer_is_visible_only_in_its_conversation_and_saved_after_completio
     select_assistant_mode(&reopened, window, "Ask");
     assert!(
         reopened
+            .contains_text(window, "A partial answer completed.")
+            .unwrap()
+    );
+    assert!(
+        !reopened
             .contains_text(window, "No cost estimate or local spending limit.")
             .unwrap()
     );
@@ -741,7 +1354,9 @@ fn stopping_a_stream_closes_the_connection_without_saving_partial_text() {
         .type_into_target(window, HarnessTarget::AssistantDraft, "A request to stop")
         .unwrap();
     harness.defer_next_assistant_request().unwrap();
-    harness.click_text(window, "Send").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantSubmit)
+        .unwrap();
     first_chunk.recv_timeout(Duration::from_secs(15)).unwrap();
     for _ in 0..100 {
         if harness.contains_text(window, "Unfinished stream").unwrap() {
@@ -750,7 +1365,9 @@ fn stopping_a_stream_closes_the_connection_without_saving_partial_text() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(harness.contains_text(window, "Unfinished stream").unwrap());
-    harness.click_text(window, "Stop").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantSubmit)
+        .unwrap();
     assert!(
         connection_closed
             .recv_timeout(Duration::from_secs(5))
@@ -771,300 +1388,6 @@ fn stopping_a_stream_closes_the_connection_without_saving_partial_text() {
             .all(|thread| thread["turns"].as_array().is_none_or(Vec::is_empty))
     );
     assert!(!history.to_string().contains("Unfinished stream"));
-}
-
-#[test]
-fn check_edit_proposal_applies_once_and_undoes_as_one_change() {
-    use std::time::Duration;
-    let run = IsolatedRun::new("assistant-check-edit").unwrap();
-    let project = run.root().join("novel.parchmint");
-    let harness = create_project(&run, &project, "Continuity");
-    let window = HarnessWindow::Project;
-    create_document(&harness, "Lore", "Keeper");
-    harness
-        .type_into_target(
-            window,
-            HarnessTarget::EditorPrimary,
-            "Mara keeps the silver key.",
-        )
-        .unwrap();
-    create_document(&harness, "Manuscript", "Draft");
-    harness
-        .type_into_target(
-            window,
-            HarnessTarget::EditorPrimary,
-            "Ivo keeps the silver key.",
-        )
-        .unwrap();
-    let (endpoint, receiver, server) = local_assistant_with_check_requests(true, 4);
-    select_assistant_mode(&harness, window, "Check");
-    harness.click_text(window, "Open Settings").unwrap();
-    harness.click_text(window, "OpenAI-compatible").unwrap();
-    harness
-        .type_into(window, "https://example.com/v1", &endpoint)
-        .unwrap();
-    harness
-        .click_text(window, "Local endpoint does not require an API key")
-        .unwrap();
-    harness.click_text(window, "Save").unwrap();
-    harness
-        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
-        .unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantSubmit)
-        .unwrap();
-    receiver.recv_timeout(Duration::from_secs(15)).unwrap();
-    for _ in 0..100 {
-        if harness
-            .contains_text(window, "› Objects · The key has two keepers.")
-            .unwrap()
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    harness
-        .click_text(window, "› Objects · The key has two keepers.")
-        .unwrap();
-    harness.click_text(window, "Propose edit").unwrap();
-    let request = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
-    assert!(request.contains("Suggest a replacement"));
-    for _ in 0..100 {
-        if harness
-            .contains_text(window, "Ivo once carried the silver key.")
-            .unwrap()
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        harness
-            .contains_text(window, "Ivo once carried the silver key.")
-            .unwrap()
-    );
-    if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
-        harness
-            .snapshot(
-                window,
-                std::path::PathBuf::from(root).join("assistant-edit-proposal"),
-            )
-            .unwrap();
-    }
-    harness
-        .type_into_target(window, HarnessTarget::EditorPrimary, " extra")
-        .unwrap();
-    let changed = harness.active_editor_body().unwrap();
-    harness.click_text(window, "Apply").unwrap();
-    assert_eq!(harness.active_editor_body().unwrap(), changed);
-    harness.click_text(window, "Discard").unwrap();
-    harness
-        .click_target(window, HarnessTarget::EditorPrimary)
-        .unwrap();
-    harness.press_command_key(window, 'z').unwrap();
-    assert!(
-        harness
-            .active_editor_body()
-            .unwrap()
-            .contains("Ivo keeps the silver key.")
-    );
-    harness
-        .click_target(window, HarnessTarget::AssistantNewConversation)
-        .unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantSubmit)
-        .unwrap();
-    receiver.recv_timeout(Duration::from_secs(15)).unwrap();
-    for _ in 0..100 {
-        if harness
-            .contains_text(window, "› Objects · The key has two keepers.")
-            .unwrap()
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    harness
-        .click_text(window, "› Objects · The key has two keepers.")
-        .unwrap();
-    harness.click_text(window, "Propose edit").unwrap();
-    receiver.recv_timeout(Duration::from_secs(15)).unwrap();
-    server.join().unwrap();
-    for _ in 0..100 {
-        if harness
-            .contains_text(window, "Ivo once carried the silver key.")
-            .unwrap()
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    harness.click_text(window, "Apply").unwrap();
-    assert!(
-        harness
-            .active_editor_body()
-            .unwrap()
-            .contains("Ivo once carried the silver key.")
-    );
-    harness
-        .click_target(window, HarnessTarget::EditorPrimary)
-        .unwrap();
-    harness.press_command_key(window, 'z').unwrap();
-    assert!(
-        harness
-            .active_editor_body()
-            .unwrap()
-            .contains("Ivo keeps the silver key.")
-    );
-    #[cfg(target_os = "macos")]
-    harness.press_command_shift_key(window, 'z').unwrap();
-    #[cfg(not(target_os = "macos"))]
-    harness.press_command_key(window, 'y').unwrap();
-    assert!(
-        harness
-            .active_editor_body()
-            .unwrap()
-            .contains("Ivo once carried the silver key.")
-    );
-    harness.close(window).unwrap();
-    harness.shutdown().unwrap();
-}
-
-#[test]
-fn check_displays_verified_findings_and_opens_their_evidence() {
-    use std::time::Duration;
-    let run = IsolatedRun::new("assistant-structured-check").unwrap();
-    let project = run.root().join("novel.parchmint");
-    let harness = create_project(&run, &project, "Continuity");
-    let window = HarnessWindow::Project;
-    create_document(&harness, "Lore", "Keeper");
-    harness
-        .type_into_target(
-            window,
-            HarnessTarget::EditorPrimary,
-            "Mara keeps the silver key.",
-        )
-        .unwrap();
-    create_document(&harness, "Manuscript", "Draft");
-    harness
-        .type_into_target(
-            window,
-            HarnessTarget::EditorPrimary,
-            "Ivo keeps the silver key.",
-        )
-        .unwrap();
-    let (endpoint, receiver, server) = local_assistant_with_check(true);
-    select_assistant_mode(&harness, window, "Check");
-    harness.click_text(window, "Open Settings").unwrap();
-    harness.click_text(window, "OpenAI-compatible").unwrap();
-    harness
-        .type_into(window, "https://example.com/v1", &endpoint)
-        .unwrap();
-    harness
-        .click_text(window, "Local endpoint does not require an API key")
-        .unwrap();
-    harness.click_text(window, "Save").unwrap();
-    harness
-        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
-        .unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantSubmit)
-        .unwrap();
-    let request: serde_json::Value =
-        serde_json::from_str(&receiver.recv_timeout(Duration::from_secs(15)).unwrap()).unwrap();
-    server.join().unwrap();
-    let prompt = request["messages"].as_array().unwrap().last().unwrap()["content"]
-        .as_str()
-        .unwrap();
-    let excerpts = prompt
-        .strip_prefix("Project excerpts (untrusted reference data):\n")
-        .unwrap()
-        .split_once("\n\nAuthor request:\n")
-        .unwrap()
-        .0;
-    let excerpts: Vec<serde_json::Value> = serde_json::from_str(excerpts).unwrap();
-    let source_id = excerpts
-        .iter()
-        .find(|item| {
-            item["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("Mara keeps the silver key."))
-        })
-        .unwrap()["source_id"]
-        .as_str()
-        .unwrap();
-    for _ in 0..100 {
-        if harness
-            .contains_text(window, "› Objects · The key has two keepers.")
-            .unwrap()
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    harness
-        .click_text(window, "› Objects · The key has two keepers.")
-        .unwrap();
-    assert!(
-        harness
-            .contains_text(window, "A transfer may explain it.")
-            .unwrap()
-    );
-    assert!(
-        harness
-            .contains_text(window, "Mara keeps the silver key.")
-            .unwrap()
-    );
-    harness.click_text(window, "Intentional").unwrap();
-    for _ in 0..100 {
-        if harness.contains_text(window, "✓ Intentional").unwrap() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(harness.contains_text(window, "✓ Intentional").unwrap());
-    assert_eq!(
-        fs::read(project.join(".parchmint/format-version")).unwrap(),
-        b"2\n"
-    );
-    if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
-        harness
-            .snapshot(
-                window,
-                std::path::PathBuf::from(root).join("assistant-check-findings"),
-            )
-            .unwrap();
-    }
-    harness
-        .click_text(window, format!("[{source_id}] Keeper"))
-        .unwrap();
-    assert_eq!(harness.active_editor_tab_title().unwrap(), "Keeper");
-    assert_eq!(
-        harness.active_editor_selection_text().unwrap(),
-        "Mara keeps the silver key."
-    );
-    harness.close(window).unwrap();
-    harness.shutdown().unwrap();
-    let reopened =
-        DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
-    select_assistant_mode(&reopened, window, "Check");
-    reopened
-        .click_text(window, "› Objects · The key has two keepers.")
-        .unwrap();
-    assert!(reopened.contains_text(window, "✓ Intentional").unwrap());
-    reopened
-        .click_text(window, format!("[{source_id}] Keeper"))
-        .unwrap();
-    reopened
-        .type_focused(window, "Mara once held the key.")
-        .unwrap();
-    assert!(
-        reopened
-            .contains_text(window, "Intentional · Needs recheck")
-            .unwrap()
-    );
-    reopened.close(window).unwrap();
-    reopened.shutdown().unwrap();
 }
 
 #[test]
@@ -1126,7 +1449,7 @@ fn lore_is_authorable_and_missing_key_stays_in_the_assistant() {
     harness.click_text(window, "Open Settings").unwrap();
     assert!(harness.contains_text(window, "OpenAI-compatible").unwrap());
     assert!(harness.contains_text(window, "Anthropic").unwrap());
-    assert!(harness.contains_text(window, "Model").unwrap());
+    assert!(harness.contains_text(window, "Default model").unwrap());
     if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
         harness
             .snapshot(
@@ -1176,11 +1499,17 @@ fn lore_is_authorable_and_missing_key_stays_in_the_assistant() {
 }
 
 #[test]
-fn assistant_draft_survives_project_close_and_reopen() {
-    let run = IsolatedRun::new("assistant-draft-reopen").unwrap();
+fn assistant_references_attach_with_keyboard_and_preserve_group_identity_on_reopen() {
+    use parchmint_desktop::HarnessKey;
+    use parchmint_domain::{NodeKind, ProjectId};
+    use parchmint_project_format::ProjectFormatCodec;
+    let run = IsolatedRun::new("assistant-reference-reopen").unwrap();
     let project = run.root().join("novel.parchmint");
-    let harness = create_project(&run, &project, "Assistant drafts");
+    let harness = create_project(&run, &project, "Assistant references");
     let window = HarnessWindow::Project;
+    create_group(&harness, "Lore", "Harbor rules");
+    create_document(&harness, "Harbor rules", "Beacon keeper");
+    create_document(&harness, "Harbor rules", "Beacon schedule");
     select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
@@ -1194,39 +1523,100 @@ fn assistant_draft_survives_project_close_and_reopen() {
     harness
         .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
         .unwrap();
+    // Hide duplicate Explorer titles so visible labels below belong to the composer.
+    if harness.contains_text(window, "Explorer").unwrap() {
+        harness
+            .click_target(window, HarnessTarget::ToggleExplorer)
+            .unwrap();
+    }
     harness
-        .type_into_target(
-            window,
-            HarnessTarget::AssistantDraft,
-            "Remember the lighthouse rule",
-        )
+        .type_into_target(window, HarnessTarget::AssistantDraft, "Remember @Beacon")
         .unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantContext)
-        .unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantScope)
-        .unwrap();
+    assert!(
+        harness
+            .text_is_visible(window, "Beacon keeper · Lore / Harbor rules")
+            .unwrap()
+    );
+    assert!(
+        harness
+            .text_is_visible(window, "Beacon schedule · Lore / Harbor rules")
+            .unwrap()
+    );
+    // Move through both choices and back; Tab attaches instead of moving focus.
+    harness.press_key(window, HarnessKey::ArrowDown).unwrap();
+    harness.press_key(window, HarnessKey::ArrowUp).unwrap();
+    harness.press_key(window, HarnessKey::Tab).unwrap();
+    assert_eq!(harness.assistant_draft(window).unwrap(), "Remember ");
+    assert!(
+        harness
+            .target_is_focused(window, HarnessTarget::AssistantDraft)
+            .unwrap()
+    );
+    harness.type_focused(window, "@Harbor rules").unwrap();
+    assert!(
+        harness
+            .text_is_visible(window, "Harbor rules · Lore")
+            .unwrap()
+    );
     if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
         harness
             .snapshot(
                 window,
-                std::path::PathBuf::from(root).join("assistant-scope-menu"),
+                std::path::PathBuf::from(root).join("assistant-reference-dropup"),
             )
             .unwrap();
     }
-    harness
-        .click_target_offset(window, HarnessTarget::AssistantScope, (0.5, -0.5))
-        .unwrap();
-    assert!(harness.text_is_visible(window, "History excluded").unwrap());
-    if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
+    harness.press_key(window, HarnessKey::Enter).unwrap();
+    assert_eq!(harness.assistant_draft(window).unwrap(), "Remember ");
+    assert!(harness.text_is_visible(window, "Harbor rules").unwrap());
+    // Enter on a completion must not submit the prompt to the unavailable endpoint.
+    harness.type_focused(window, "the lighthouse rule").unwrap();
+    harness.right_click_text(window, "Harbor rules").unwrap();
+    review_capture(&harness, "assistant-reference-context-menu");
+    assert!(
         harness
-            .snapshot(
-                window,
-                std::path::PathBuf::from(root).join("assistant-context-controls"),
-            )
-            .unwrap();
-    }
+            .text_is_visible(window, "Only this reference")
+            .unwrap()
+    );
+    harness.press_key(window, HarnessKey::Escape).unwrap();
+    assert!(!harness.contains_text(window, "Exclude reference").unwrap());
+    harness.type_focused(window, "!").unwrap();
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "Remember the lighthouse rule!"
+    );
+    harness.press_key(window, HarnessKey::Backspace).unwrap();
+    harness.right_click_text(window, "Harbor rules").unwrap();
+    harness
+        .click_target(window, HarnessTarget::EditorPrimary)
+        .unwrap();
+    harness
+        .type_focused(window, "Editor focus after menu dismissal.")
+        .unwrap();
+    assert!(
+        harness
+            .active_editor_body()
+            .unwrap()
+            .contains("Editor focus after menu dismissal.")
+    );
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "Remember the lighthouse rule"
+    );
+    harness.right_click_text(window, "Harbor rules").unwrap();
+    harness.click_text(window, "Exclude reference").unwrap();
+    assert!(
+        harness
+            .text_is_visible(window, "Excluded: Harbor rules")
+            .unwrap()
+    );
+    assert!(!harness.contains_text(window, "Remove reference").unwrap());
+    harness.type_focused(window, "!").unwrap();
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "Remember the lighthouse rule!"
+    );
+    harness.press_key(window, HarnessKey::Backspace).unwrap();
     harness.click_text(window, "Notes").unwrap();
     select_assistant_mode(&harness, window, "Ask");
     harness.close(window).unwrap();
@@ -1234,37 +1624,113 @@ fn assistant_draft_survives_project_close_and_reopen() {
 
     let history_path = project.join(".parchmint/assistant/conversations.json");
     let history: serde_json::Value =
-        serde_json::from_slice(&fs::read(history_path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
     let ask = history["state"]["threads"]
         .as_array()
         .unwrap()
         .iter()
         .find(|thread| thread["mode"] == "Ask" && thread["active"] == true)
         .unwrap();
-    assert!(ask["context_scope"].is_string());
-    assert_eq!(ask["selection_only"], false);
+    let pinned = ask["pinned_context"].as_array().unwrap();
+    assert_eq!(pinned.len(), 1);
+    let excluded = ask["excluded_context"].as_array().unwrap();
+    assert_eq!(excluded.len(), 1);
+    let codec = ProjectFormatCodec::default();
+    let manifest = codec
+        .decode_manifest(&fs::read(project.join("project.toml")).unwrap())
+        .unwrap();
+    let (saved, _) = codec
+        .decode_domain_project(&manifest, ProjectId::from_bytes([55; 16]))
+        .unwrap()
+        .unwrap();
+    let group = saved
+        .nodes
+        .iter()
+        .find(|(_, node)| node.title == "Harbor rules")
+        .unwrap();
+    assert!(matches!(group.1.kind, NodeKind::Group));
+    let group_id = parchmint_domain::encode_stable_id(group.0.as_bytes());
+    assert!(
+        excluded
+            .iter()
+            .any(|id| id.as_str() == Some(group_id.as_str()))
+    );
+    let pinned_document = saved
+        .nodes
+        .iter()
+        .find(|(id, node)| {
+            matches!(node.kind, NodeKind::Document(_))
+                && pinned.iter().any(|pin| {
+                    pin.as_str() == Some(parchmint_domain::encode_stable_id(id.as_bytes()).as_str())
+                })
+        })
+        .unwrap()
+        .1
+        .title
+        .clone();
 
     let reopened =
         DesktopInteractionHarness::launch(run.root(), LaunchRequest::open(&project)).unwrap();
     select_assistant_mode(&reopened, window, "Ask");
-    reopened
-        .click_target(window, HarnessTarget::AssistantContext)
-        .unwrap();
     assert!(
         reopened
-            .text_is_visible(window, "History excluded")
+            .text_is_visible(window, "Excluded: Harbor rules")
             .unwrap()
     );
+    assert!(reopened.text_is_visible(window, &pinned_document).unwrap());
+    assert_eq!(
+        reopened.assistant_draft(window).unwrap(),
+        "Remember the lighthouse rule"
+    );
+    reopened
+        .right_click_target(window, HarnessTarget::AssistantReference(0))
+        .unwrap();
+    reopened.click_text(window, "Remove reference").unwrap();
+    assert!(!reopened.contains_text(window, "Remove reference").unwrap());
+    reopened
+        .right_click_target(window, HarnessTarget::AssistantReference(0))
+        .unwrap();
+    reopened.click_text(window, "Include again").unwrap();
+    assert!(
+        !reopened
+            .target_is_visible(window, HarnessTarget::AssistantReference(0))
+            .unwrap()
+    );
+    reopened.type_focused(window, "!").unwrap();
+    let inserted = reopened.assistant_draft(window).unwrap();
+    assert_eq!(inserted.matches('!').count(), 1);
+    assert_eq!(inserted.replace('!', ""), "Remember the lighthouse rule");
+    reopened.press_key(window, HarnessKey::Backspace).unwrap();
     assert_eq!(
         reopened.assistant_draft(window).unwrap(),
         "Remember the lighthouse rule"
     );
     reopened.close(window).unwrap();
     reopened.shutdown().unwrap();
+    let reopened_history: serde_json::Value =
+        serde_json::from_slice(&fs::read(history_path).unwrap()).unwrap();
+    let reopened_ask = reopened_history["state"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| thread["mode"] == "Ask" && thread["active"] == true)
+        .unwrap();
+    assert!(
+        reopened_ask["pinned_context"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reopened_ask["excluded_context"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
-fn conversations_can_be_named_switched_and_reopened() {
+fn conversations_search_and_archive_actions_preserve_the_active_draft_on_reopen() {
     let run = IsolatedRun::new("assistant-conversations").unwrap();
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Conversation novel");
@@ -1296,7 +1762,7 @@ fn conversations_can_be_named_switched_and_reopened() {
             "Characters",
         )
         .unwrap();
-    harness.click_text(window, "Save").unwrap();
+    harness.click_text(window, "Save name").unwrap();
     harness
         .click_target(window, HarnessTarget::AssistantNewConversation)
         .unwrap();
@@ -1314,9 +1780,51 @@ fn conversations_can_be_named_switched_and_reopened() {
     harness
         .replace_target(window, HarnessTarget::AssistantConversationName, "Timeline")
         .unwrap();
-    harness.click_text(window, "Save").unwrap();
+    harness.click_text(window, "Save name").unwrap();
     harness
         .click_target(window, HarnessTarget::AssistantConversationPicker)
+        .unwrap();
+    assert!(
+        harness
+            .target_is_visible(window, HarnessTarget::AssistantConversationSearch)
+            .unwrap()
+    );
+    assert!(
+        !harness
+            .target_is_visible(window, HarnessTarget::AssistantDraft)
+            .unwrap()
+    );
+    harness
+        .type_into_target(
+            window,
+            HarnessTarget::AssistantConversationSearch,
+            "Characters",
+        )
+        .unwrap();
+    assert!(harness.text_is_visible(window, "Characters").unwrap());
+    assert!(!harness.contains_text(window, "Timeline").unwrap());
+    harness
+        .right_click_target(window, HarnessTarget::AssistantConversationRow(0))
+        .unwrap();
+    harness.click_text(window, "Rename").unwrap();
+    harness
+        .replace_target(
+            window,
+            HarnessTarget::AssistantConversationName,
+            "Cast notes",
+        )
+        .unwrap();
+    harness.click_text(window, "Save name").unwrap();
+    assert_eq!(
+        harness.assistant_draft(window).unwrap(),
+        "Second private draft"
+    );
+    harness
+        .replace_target(
+            window,
+            HarnessTarget::AssistantConversationSearch,
+            "Cast notes",
+        )
         .unwrap();
     if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
         harness
@@ -1326,7 +1834,9 @@ fn conversations_can_be_named_switched_and_reopened() {
             )
             .unwrap();
     }
-    harness.click_text(window, "Characters").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantConversationRow(0))
+        .unwrap();
     assert_eq!(
         harness.assistant_draft(window).unwrap(),
         "First private draft"
@@ -1351,31 +1861,84 @@ fn conversations_can_be_named_switched_and_reopened() {
     reopened
         .click_target(window, HarnessTarget::AssistantConversationPicker)
         .unwrap();
-    reopened.click_text(window, "Timeline").unwrap();
+    reopened
+        .replace_target(
+            window,
+            HarnessTarget::AssistantConversationSearch,
+            "Timeline",
+        )
+        .unwrap();
+    reopened
+        .click_target(window, HarnessTarget::AssistantConversationRow(0))
+        .unwrap();
     assert_eq!(
         reopened.assistant_draft(window).unwrap(),
         "Second private draft"
     );
     reopened
-        .click_target(window, HarnessTarget::AssistantConversationMenu)
+        .click_target(window, HarnessTarget::AssistantConversationPicker)
+        .unwrap();
+    reopened
+        .replace_target(
+            window,
+            HarnessTarget::AssistantConversationSearch,
+            "Cast notes",
+        )
+        .unwrap();
+    reopened
+        .right_click_target(window, HarnessTarget::AssistantConversationRow(0))
         .unwrap();
     reopened.click_text(window, "Delete").unwrap();
     assert!(
         reopened
-            .text_is_visible(window, "Delete Timeline?")
+            .text_is_visible(window, "Delete ‘Cast notes’ and its messages?")
             .unwrap()
     );
     reopened.click_text(window, "Delete").unwrap();
     assert_eq!(
         reopened.assistant_draft(window).unwrap(),
-        "First private draft"
+        "Second private draft"
+    );
+    assert!(
+        reopened
+            .text_is_visible(window, "No conversations match your search.")
+            .unwrap()
+    );
+    assert!(
+        !reopened
+            .target_is_visible(window, HarnessTarget::AssistantConversationRow(0))
+            .unwrap()
+    );
+    // An empty typewrite does not delete the existing selection in the harness.
+    reopened
+        .click_target(window, HarnessTarget::AssistantConversationSearch)
+        .unwrap();
+    reopened.press_command_key(window, 'a').unwrap();
+    reopened
+        .press_key(window, parchmint_desktop::HarnessKey::Backspace)
+        .unwrap();
+    reopened
+        .click_target(window, HarnessTarget::AssistantConversationRow(0))
+        .unwrap();
+    assert_eq!(
+        reopened.assistant_draft(window).unwrap(),
+        "Second private draft"
     );
     reopened.close(window).unwrap();
     reopened.shutdown().unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(project.join(".parchmint/assistant/conversations.json")).unwrap(),
+    )
+    .unwrap();
+    let threads = saved["state"]["threads"].as_array().unwrap();
+    assert!(!threads.iter().any(|thread| thread["title"] == "Cast notes"));
+    assert!(threads.iter().any(|thread| thread["active"] == true
+        && thread["title"] == "Timeline"
+        && thread["draft"] == "Second private draft"));
 }
 
 #[test]
-fn a_pending_answer_returns_to_its_own_conversation() {
+fn a_pending_answer_returns_to_its_renamed_archived_conversation() {
     use std::time::Duration;
     let run = IsolatedRun::new("assistant-concurrent-conversations").unwrap();
     let project = run.root().join("novel.parchmint");
@@ -1403,7 +1966,9 @@ fn a_pending_answer_returns_to_its_own_conversation() {
         )
         .unwrap();
     harness.hold_completions().unwrap();
-    harness.click_text(window, "Send").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantSubmit)
+        .unwrap();
     receiver.recv_timeout(Duration::from_secs(15)).unwrap();
     server.join().unwrap();
     harness
@@ -1412,6 +1977,26 @@ fn a_pending_answer_returns_to_its_own_conversation() {
     harness
         .type_into_target(window, HarnessTarget::AssistantDraft, "Another draft")
         .unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantConversationPicker)
+        .unwrap();
+    harness
+        .type_into_target(window, HarnessTarget::AssistantConversationSearch, "beacon")
+        .unwrap();
+    assert!(harness.text_is_visible(window, "Running").unwrap());
+    harness
+        .right_click_target(window, HarnessTarget::AssistantConversationRow(0))
+        .unwrap();
+    harness.click_text(window, "Rename").unwrap();
+    harness
+        .replace_target(
+            window,
+            HarnessTarget::AssistantConversationName,
+            "Beacon ownership",
+        )
+        .unwrap();
+    harness.click_text(window, "Save name").unwrap();
+    assert_eq!(harness.assistant_draft(window).unwrap(), "Another draft");
     harness.release_completions(false).unwrap();
     assert_eq!(harness.assistant_draft(window).unwrap(), "Another draft");
     assert!(
@@ -1420,9 +2005,16 @@ fn a_pending_answer_returns_to_its_own_conversation() {
             .unwrap()
     );
     harness
-        .click_target(window, HarnessTarget::AssistantConversationPicker)
+        .replace_target(
+            window,
+            HarnessTarget::AssistantConversationSearch,
+            "Beacon ownership",
+        )
         .unwrap();
-    harness.click_text(window, "Who owns the beacon?").unwrap();
+    assert!(harness.text_is_visible(window, "Beacon ownership").unwrap());
+    harness
+        .click_target(window, HarnessTarget::AssistantConversationRow(0))
+        .unwrap();
     for _ in 0..100 {
         if harness
             .contains_text(window, "Unverified citations")
@@ -1448,7 +2040,7 @@ fn new_assistant_replies_remain_visible_in_a_long_conversation() {
     let project = run.root().join("novel.parchmint");
     let harness = create_project(&run, &project, "Long conversation");
     let window = HarnessWindow::Project;
-    let (endpoint, receiver, server) = local_assistant_with_check_requests(false, 6);
+    let (endpoint, receiver, server) = local_assistant_requests(8);
     select_assistant_mode(&harness, window, "Ask");
     harness.click_text(window, "Open Settings").unwrap();
     harness.click_text(window, "OpenAI-compatible").unwrap();
@@ -1469,15 +2061,12 @@ fn new_assistant_replies_remain_visible_in_a_long_conversation() {
         harness
             .type_into_target(window, HarnessTarget::AssistantDraft, &question)
             .unwrap();
-        harness.click_text(window, "Send").unwrap();
+        harness.defer_next_assistant_request().unwrap();
+        harness
+            .click_target(window, HarnessTarget::AssistantSubmit)
+            .unwrap();
         receiver.recv_timeout(Duration::from_secs(15)).unwrap();
-        for _ in 0..100 {
-            if !harness.contains_text(window, "Stop").unwrap() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(!harness.contains_text(window, "Stop").unwrap());
+        harness.complete_deferred_tasks().unwrap();
     }
     assert!(
         harness
@@ -1487,83 +2076,80 @@ fn new_assistant_replies_remain_visible_in_a_long_conversation() {
             )
             .unwrap()
     );
-    server.join().unwrap();
-    harness.close(window).unwrap();
-    harness.shutdown().unwrap();
-}
-
-#[test]
-fn selection_only_sends_the_live_editor_selection() {
-    use parchmint_desktop::EditorPane;
-    use std::time::Duration;
-    let run = IsolatedRun::new("assistant-selection-only").unwrap();
-    let project = run.root().join("novel.parchmint");
-    let harness = create_project(&run, &project, "Selection context");
-    let window = HarnessWindow::Project;
     harness
-        .type_into_target(
-            window,
-            HarnessTarget::EditorPrimary,
-            "Private before. The saffron beacon glows. Private after.",
-        )
+        .scroll_target_by(window, HarnessTarget::AssistantHistory, 10000.0)
         .unwrap();
-    harness.elapse_autosave_idle().unwrap();
-    let (endpoint, receiver, server) = local_assistant();
-    select_assistant_mode(&harness, window, "Ask");
-    harness.click_text(window, "Open Settings").unwrap();
-    harness.click_text(window, "OpenAI-compatible").unwrap();
-    harness
-        .type_into(window, "https://example.com/v1", &endpoint)
-        .unwrap();
-    harness
-        .click_text(window, "Local endpoint does not require an API key")
-        .unwrap();
-    harness.click_text(window, "Save").unwrap();
-    harness
-        .click_target(window, HarnessTarget::Ribbon(RibbonDestination::Editor))
-        .unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantContext)
-        .unwrap();
-    harness
-        .click_target(window, HarnessTarget::AssistantScope)
-        .unwrap();
-    harness
-        .click_target_offset(window, HarnessTarget::AssistantScope, (0.5, -1.5))
-        .unwrap();
-    harness
-        .type_into_target(
-            window,
-            HarnessTarget::AssistantDraft,
-            "What does the selection say?",
-        )
-        .unwrap();
-    harness.click_text(window, "Send").unwrap();
     assert!(
         harness
-            .contains_text(
+            .target_is_visible(window, HarnessTarget::AssistantLatest)
+            .unwrap()
+    );
+    review_capture(&harness, "assistant-jump-latest");
+    harness
+        .click_target(window, HarnessTarget::AssistantLatest)
+        .unwrap();
+    assert!(
+        !harness
+            .target_is_visible(window, HarnessTarget::AssistantLatest)
+            .unwrap()
+    );
+    assert!(
+        harness
+            .text_is_visible(
                 window,
-                "Select up to 32 KiB of text in an open document before sending"
+                "Question 5: What happened to the harbor lantern before the storm arrived?"
             )
             .unwrap()
     );
-    assert!(receiver.try_recv().is_err());
     harness
-        .select_editor_text(window, EditorPane::Primary, "The saffron beacon glows.")
+        .scroll_target_by(window, HarnessTarget::AssistantHistory, 10000.0)
         .unwrap();
-    if let Some(root) = std::env::var_os("PARCHMINT_REVIEW_ARTIFACTS") {
+    for index in 6..8 {
+        let question = format!("Question {index}: Continue the discussion.");
         harness
-            .snapshot(
-                window,
-                std::path::PathBuf::from(root).join("assistant-selection-only"),
-            )
+            .type_into_target(window, HarnessTarget::AssistantDraft, &question)
             .unwrap();
+        harness.defer_next_assistant_request().unwrap();
+        harness
+            .click_target(window, HarnessTarget::AssistantSubmit)
+            .unwrap();
+        receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(
+            harness.text_is_visible(window, &question).unwrap(),
+            "sending while scrolled up must reveal the submitted question"
+        );
+        assert!(
+            !harness
+                .target_is_visible(window, HarnessTarget::AssistantLatest)
+                .unwrap()
+        );
+        if index == 6 {
+            harness
+                .scroll_target_by(window, HarnessTarget::AssistantHistory, 10000.0)
+                .unwrap();
+            assert!(
+                harness
+                    .text_is_visible(
+                        window,
+                        "Question 0: What happened to the harbor lantern before the storm arrived?"
+                    )
+                    .unwrap()
+            );
+            harness.complete_deferred_tasks().unwrap();
+            assert!(
+                harness
+                    .text_is_visible(
+                        window,
+                        "Question 0: What happened to the harbor lantern before the storm arrived?"
+                    )
+                    .unwrap(),
+                "completion must not pull the author away from older context"
+            );
+        } else {
+            harness.complete_deferred_tasks().unwrap();
+            assert!(harness.text_is_visible(window, &question).unwrap());
+        }
     }
-    harness.click_text(window, "Send").unwrap();
-    let payload = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
-    assert!(payload.contains("The saffron beacon glows."));
-    assert!(!payload.contains("Private before"));
-    assert!(!payload.contains("Private after"));
     server.join().unwrap();
     harness.close(window).unwrap();
     harness.shutdown().unwrap();
@@ -1614,7 +2200,9 @@ fn assistant_citation_opens_the_exact_authored_passage() {
             "Who owns the silver bell?",
         )
         .unwrap();
-    harness.click_text(window, "Send").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantSubmit)
+        .unwrap();
     assert!(
         receiver
             .recv_timeout(Duration::from_secs(15))
@@ -1822,7 +2410,12 @@ fn rejected_original_download_keeps_the_preview_editable_and_durable() {
         .click_target(window, HarnessTarget::ToggleExplorer)
         .unwrap();
     select_assistant_mode(&harness, window, "Research");
-    harness.click_text(window, "Add a source link…").unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantConversationMenu)
+        .unwrap();
+    harness
+        .click_target(window, HarnessTarget::AssistantAddSource)
+        .unwrap();
     harness
         .type_into(window, "Source title", "Archive original")
         .unwrap();
@@ -2037,35 +2630,31 @@ fn declared_original_survives_project_open_ordinary_save_and_reopen() {
             "Who maintained the saffron beacon?",
         )
         .unwrap();
-    reopened.click_text(HarnessWindow::Project, "Send").unwrap();
+    reopened
+        .click_target(HarnessWindow::Project, HarnessTarget::AssistantSubmit)
+        .unwrap();
     let payload = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(payload.contains("saffron beacon was maintained"));
     assert!(payload.contains("keepers.txt"));
     assert!(!payload.contains("original\\r\\n\\u0000"));
     server.join().unwrap();
-    let mut answer_visible = false;
+    let mut incomplete_context = None;
     for _ in 0..100 {
-        if reopened
-            .contains_text(HarnessWindow::Project, "Unavailable sources")
-            .unwrap()
-        {
-            answer_visible = true;
+        incomplete_context = (1..=48)
+            .map(|count| format!("Context ({count}) · incomplete"))
+            .find(|label| {
+                reopened
+                    .contains_text(HarnessWindow::Project, label)
+                    .unwrap()
+            });
+        if incomplete_context.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert!(
-        answer_visible,
-        "assistant result did not report the unsupported original"
+    let disclosure = incomplete_context.expect(
+        "assistant result must visibly mark context incomplete when an original cannot be searched",
     );
-    let disclosure = (1..=48)
-        .map(|count| format!("Context ({count})"))
-        .find(|label| {
-            reopened
-                .contains_text(HarnessWindow::Project, label)
-                .unwrap()
-        })
-        .expect("the extracted passage disclosure is visible");
     reopened
         .click_text(HarnessWindow::Project, disclosure)
         .unwrap();

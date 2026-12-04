@@ -194,16 +194,32 @@ def build_package(staged, output, platform, version, architecture):
     elif platform == "macos":
         macos_package(staged, output)
     elif platform == "windows":
+        thumbprint = os.environ.get("PARCHMINT_WINDOWS_SIGNING_THUMBPRINT")
+        if os.environ.get("PARCHMINT_REQUIRE_WINDOWS_SIGNING") == "1" and not thumbprint:
+            raise ValueError("Windows release signing certificate is required")
+        if thumbprint:
+            windows_sign(staged / "parchmint.exe", thumbprint)
         subprocess.run(["wix", "build", str(ROOT / "packaging/windows/package.wxs"),
                         "-arch", {"x86_64": "x64", "aarch64": "arm64"}[architecture],
                         "-d", f"Version={version}", "-bindpath", f"payload={staged}",
                         "-intermediatefolder", str(staged.parent / "wix"),
                         "-pdbtype", "none", "-out", str(output)], check=True)
+        if thumbprint:
+            windows_sign(output, thumbprint)
     else:
         raise ValueError(f"unsupported package platform: {platform}")
     with output.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     checksum.write_text(f"{digest}  {output.name}\n", encoding="ascii")
+
+
+def windows_sign(path, thumbprint):
+    """Sign and verify a file with a certificate in the current user's store."""
+    signtool = os.environ.get("PARCHMINT_SIGNTOOL", "signtool")
+    timestamp = os.environ.get("PARCHMINT_WINDOWS_TIMESTAMP_URL", "http://timestamp.digicert.com")
+    subprocess.run([signtool, "sign", "/sha1", thumbprint, "/fd", "SHA256",
+                    "/tr", timestamp, "/td", "SHA256", str(path)], check=True)
+    subprocess.run([signtool, "verify", "/pa", "/all", str(path)], check=True)
 
 
 def cargo_metadata():

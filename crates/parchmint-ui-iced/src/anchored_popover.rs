@@ -25,6 +25,49 @@ pub(crate) fn anchored<'a, M: Clone + 'a>(
         anchor,
         dismissal,
         dismiss,
+        window_anchor: false,
+        above: false,
+        enabled: true,
+    })
+}
+
+/// Anchors a context menu to a pointer position already expressed in window coordinates.
+pub(crate) fn at_window_point<'a, M: Clone + 'a>(
+    body: Element<'a, M>,
+    popup: Option<(Element<'a, M>, Point)>,
+    dismiss: M,
+) -> Element<'a, M> {
+    let enabled = popup.is_some();
+    let (card, point) =
+        popup.unwrap_or_else(|| (iced::widget::Space::new().height(0).into(), Point::ORIGIN));
+    Element::new(Anchored {
+        body,
+        card,
+        anchor: crate::Rect::new(point.x, point.y, 0.0, 0.0),
+        dismissal: Dismissal::OutsideClick,
+        dismiss,
+        window_anchor: true,
+        above: false,
+        enabled,
+    })
+}
+
+/// A completion list above a composer, without changing the conversation layout.
+pub(crate) fn above<'a, M: Clone + 'a>(
+    body: Element<'a, M>,
+    card: Option<Element<'a, M>>,
+    dismiss: M,
+) -> Element<'a, M> {
+    let enabled = card.is_some();
+    Element::new(Anchored {
+        body,
+        card: card.unwrap_or_else(|| iced::widget::Space::new().height(0).into()),
+        anchor: crate::Rect::new(0.0, 0.0, 0.0, 0.0),
+        dismissal: Dismissal::OutsideClick,
+        dismiss,
+        window_anchor: false,
+        above: true,
+        enabled,
     })
 }
 struct Anchored<'a, M> {
@@ -33,10 +76,14 @@ struct Anchored<'a, M> {
     anchor: crate::Rect,
     dismissal: Dismissal,
     dismiss: M,
+    window_anchor: bool,
+    above: bool,
+    enabled: bool,
 }
 struct PopoverMotion {
     disclosure: crate::motion::Disclosure,
     delivered: bool,
+    enabled: bool,
 }
 impl<M: Clone> Widget<M, iced::Theme, iced::Renderer> for Anchored<'_, M> {
     fn tag(&self) -> tree::Tag {
@@ -46,6 +93,7 @@ impl<M: Clone> Widget<M, iced::Theme, iced::Renderer> for Anchored<'_, M> {
         tree::State::new(PopoverMotion {
             disclosure: crate::motion::Disclosure::new(true),
             delivered: false,
+            enabled: self.enabled,
         })
     }
     fn children(&self) -> Vec<Tree> {
@@ -53,6 +101,12 @@ impl<M: Clone> Widget<M, iced::Theme, iced::Renderer> for Anchored<'_, M> {
     }
     fn diff(&self, tree: &mut Tree) {
         tree.diff_children(&[&self.body, &self.card]);
+        let state = tree.state.downcast_mut::<PopoverMotion>();
+        if self.enabled && !state.enabled {
+            state.disclosure = crate::motion::Disclosure::new(true);
+            state.delivered = false;
+        }
+        state.enabled = self.enabled;
     }
     fn size(&self) -> Size<Length> {
         self.body.as_widget().size()
@@ -134,12 +188,29 @@ impl<M: Clone> Widget<M, iced::Theme, iced::Renderer> for Anchored<'_, M> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
-        let origin = layout.position() + translation;
-        let anchor = Rectangle {
-            x: origin.x + self.anchor.left(),
-            y: origin.y + self.anchor.top(),
-            width: self.anchor.width(),
-            height: self.anchor.height(),
+        if !self.enabled {
+            return self.body.as_widget_mut().overlay(
+                &mut tree.children[0],
+                layout,
+                _r,
+                viewport,
+                translation,
+            );
+        }
+        let origin = if self.window_anchor {
+            Point::ORIGIN
+        } else {
+            layout.position() + translation
+        };
+        let anchor = if self.above {
+            layout.bounds() + translation
+        } else {
+            Rectangle {
+                x: origin.x + self.anchor.left(),
+                y: origin.y + self.anchor.top(),
+                width: self.anchor.width(),
+                height: self.anchor.height(),
+            }
         };
         Some(overlay::Element::new(Box::new(Popover {
             motion: tree.state.downcast_mut::<PopoverMotion>(),
@@ -149,6 +220,8 @@ impl<M: Clone> Widget<M, iced::Theme, iced::Renderer> for Anchored<'_, M> {
             viewport: *viewport,
             dismissal: self.dismissal,
             dismiss: self.dismiss.clone(),
+            window_anchor: self.window_anchor,
+            above: self.above,
         })))
     }
 }
@@ -160,20 +233,32 @@ struct Popover<'a, 'b, M> {
     viewport: Rectangle,
     dismissal: Dismissal,
     dismiss: M,
+    window_anchor: bool,
+    above: bool,
 }
 impl<M: Clone> overlay::Overlay<M, iced::Theme, iced::Renderer> for Popover<'_, '_, M> {
     fn layout(&mut self, r: &iced::Renderer, bounds: Size) -> layout::Node {
         let node = self.card.as_widget_mut().layout(
             self.tree,
             r,
-            &layout::Limits::new(Size::ZERO, bounds),
+            &layout::Limits::new(
+                Size::ZERO,
+                if self.above {
+                    Size::new(self.anchor.width, bounds.height)
+                } else {
+                    bounds
+                },
+            ),
         );
         let x = self.anchor.x.clamp(
             self.viewport.x,
             (self.viewport.x + self.viewport.width - node.size().width).max(self.viewport.x),
         );
         let below = self.anchor.y + self.anchor.height + 6.0;
-        let y = if below + node.size().height <= self.viewport.y + self.viewport.height {
+        let above = self.anchor.y - node.size().height - 6.0;
+        let y = if self.above && above >= self.viewport.y {
+            above
+        } else if below + node.size().height <= self.viewport.y + self.viewport.height {
             below
         } else {
             (self.anchor.y - node.size().height - 6.0).max(self.viewport.y)
@@ -189,6 +274,19 @@ impl<M: Clone> overlay::Overlay<M, iced::Theme, iced::Renderer> for Popover<'_, 
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, M>,
     ) {
+        if (self.window_anchor || self.above)
+            && matches!(
+                event,
+                Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                })
+            )
+        {
+            shell.publish(self.dismiss.clone());
+            shell.capture_event();
+            return;
+        }
         if !self.motion.disclosure.visible() {
             if let Event::Window(iced::window::Event::RedrawRequested(_)) = event {
                 if self.motion.disclosure.active() {
@@ -322,6 +420,36 @@ mod tests {
     use iced::Settings;
     use iced::widget::{Space, button, container, text};
     use iced_test::Simulator;
+
+    #[test]
+    fn window_context_menu_ignores_the_sidebar_layout_origin() {
+        let _settled = crate::motion::SettledMotion::new();
+        let content = at_window_point(
+            Space::new().width(Length::Fill).height(Length::Fill).into(),
+            Some((
+                container(button(text("Exclude reference")).on_press("exclude"))
+                    .width(180)
+                    .into(),
+                Point::new(100.0, 100.0),
+            )),
+            "dismiss",
+        );
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(600.0, 400.0),
+            container(content).padding(iced::Padding::ZERO.left(200.0).top(80.0)),
+        );
+        let bounds = simulator.find("Exclude reference").unwrap().bounds();
+        assert!(
+            bounds.x < 200.0,
+            "window point was offset by sidebar origin: {bounds:?}"
+        );
+        simulator.click("Exclude reference").unwrap();
+        assert_eq!(
+            simulator.into_messages().collect::<Vec<_>>(),
+            vec!["exclude"]
+        );
+    }
 
     #[test]
     fn hover_bridge_and_card_keep_the_anchor_stable_then_dismiss_outside() {

@@ -17,6 +17,41 @@ pub struct ProviderModel {
 }
 
 impl HttpProvider {
+    /// Fetch model choices suitable for the assistant's text conversation UI.
+    ///
+    /// This removes known non-conversation families, not a capability probe.
+    /// Compatible endpoints keep unfamiliar model names. The configured model
+    /// comes first when it is listed; stable aliases precede dated snapshots.
+    /// A manually configured ID is never invented as an available model.
+    pub fn list_assistant_models(
+        &self,
+        credential: &SecretString,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<ProviderModel>, AssistantError> {
+        let mut models = self.list_models(credential, cancelled)?;
+        models.retain(|model| is_conversation_model(self.config.protocol, &model.id));
+        // Plan and Anthropic catalogs already supply an intentional ordering.
+        // OpenAI's general catalog includes unrelated products and snapshots.
+        if self.config.protocol == Protocol::OpenAiResponses {
+            models.sort_by(|left, right| {
+                is_dated_snapshot(&left.id)
+                    .cmp(&is_dated_snapshot(&right.id))
+                    .then_with(|| openai_family_rank(&left.id).cmp(&openai_family_rank(&right.id)))
+                    .then_with(|| natural_model_order(&right.id, &left.id))
+            });
+        } else if self.config.protocol == Protocol::OpenAiCompatible {
+            models.sort_by(|left, right| natural_model_order(&left.id, &right.id));
+        }
+        if let Some(index) = models
+            .iter()
+            .position(|model| model.id == self.config.model)
+        {
+            let selected = models.remove(index);
+            models.insert(0, selected);
+        }
+        Ok(models)
+    }
+
     /// Fetch available models from this provider's validated base URL.
     ///
     /// Resolve `credential` against `self.credential_binding()` exactly as for
@@ -149,6 +184,126 @@ impl HttpProvider {
     }
 }
 
+fn openai_family_rank(id: &str) -> u8 {
+    if id.starts_with("gpt-") {
+        0
+    } else if id.starts_with('o') {
+        1
+    } else if id.starts_with("chatgpt-") {
+        2
+    } else {
+        3
+    }
+}
+
+fn is_conversation_model(protocol: Protocol, id: &str) -> bool {
+    // These catalogs serve conversation endpoints exclusively. In particular,
+    // do not infer plan capabilities from API model naming conventions.
+    if matches!(
+        protocol,
+        Protocol::AnthropicMessages | Protocol::ChatGptPlan
+    ) {
+        return true;
+    }
+    let lower = id.to_ascii_lowercase();
+    // Fine-tunes retain the capabilities of their base model.
+    let base = lower
+        .strip_prefix("ft:")
+        .and_then(|fine_tune| fine_tune.split(':').next())
+        .unwrap_or(&lower);
+    let leaf = base.rsplit('/').next().unwrap_or(base);
+    let non_conversation = leaf.split(['-', '_', '.', ':']).any(|part| {
+        matches!(
+            part,
+            "embedding"
+                | "embeddings"
+                | "embed"
+                | "rerank"
+                | "reranker"
+                | "moderation"
+                | "audio"
+                | "realtime"
+                | "transcribe"
+                | "transcription"
+                | "whisper"
+                | "tts"
+        )
+    }) || [
+        "gpt-image",
+        "chatgpt-image",
+        "gpt-live",
+        "dall-e",
+        "sora",
+        "bge-",
+        "e5-",
+    ]
+    .iter()
+    .any(|prefix| leaf.starts_with(prefix));
+    if non_conversation {
+        return false;
+    }
+    if protocol == Protocol::OpenAiCompatible {
+        return true;
+    }
+    // The Responses adapter cannot use legacy completion-only models or the
+    // specialized Chat Completions search-preview models.
+    !base.contains("instruct")
+        && !base.contains("search-preview")
+        && (base.starts_with("gpt-")
+            || base.starts_with("chatgpt-")
+            || base
+                .strip_prefix('o')
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|character| character.is_ascii_digit()))
+}
+
+fn is_dated_snapshot(id: &str) -> bool {
+    // Both YYYY-MM-DD and YYYYMMDD appear in provider model identifiers.
+    let parts = id.split(['-', ':']).collect::<Vec<_>>();
+    parts.iter().any(|part| {
+        part.len() == 8 && part.starts_with("20") && part.bytes().all(|byte| byte.is_ascii_digit())
+    }) || parts.windows(3).any(|parts| {
+        parts[0].len() == 4
+            && parts[0].starts_with("20")
+            && parts[1].len() == 2
+            && parts[2].len() == 2
+            && parts
+                .iter()
+                .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// Compare numeric portions by magnitude so generation 10 follows generation 9.
+fn natural_model_order(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut left = left.as_bytes();
+    let mut right = right.as_bytes();
+    while let (Some(&left_byte), Some(&right_byte)) = (left.first(), right.first()) {
+        if left_byte.is_ascii_digit() && right_byte.is_ascii_digit() {
+            let left_len = left.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let right_len = right
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let order = left_len
+                .cmp(&right_len)
+                .then_with(|| left[..left_len].cmp(&right[..right_len]));
+            if !order.is_eq() {
+                return order;
+            }
+            left = &left[left_len..];
+            right = &right[right_len..];
+        } else {
+            let order = left_byte.cmp(&right_byte);
+            if !order.is_eq() {
+                return order;
+            }
+            left = &left[1..];
+            right = &right[1..];
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
 fn metadata_text(value: Option<&Value>) -> Result<&str, AssistantError> {
     value
         .and_then(Value::as_str)
@@ -230,6 +385,8 @@ mod tests {
             protocol,
             base_url: "https://example.test/custom/v1/".into(),
             model: "configured-model".into(),
+            ask_system_prompt: None,
+            research_system_prompt: None,
             require_credential: true,
             compatible_function_tools: false,
             compatible_streaming: false,
@@ -280,6 +437,131 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn assistant_catalog_excludes_non_conversation_openai_products() {
+        let ids = [
+            "text-embedding-3-large",
+            "gpt-image-1",
+            "chatgpt-image-latest",
+            "gpt-4o-mini-tts",
+            "gpt-4o-transcribe",
+            "gpt-realtime",
+            "gpt-live-1",
+            "gpt-audio",
+            "whisper-1",
+            "tts-1",
+            "omni-moderation-latest",
+            "dall-e-3",
+            "sora-2",
+            "babbage-002",
+            "davinci-002",
+            "gpt-3.5-turbo-instruct",
+            "gpt-4o-search-preview",
+            "computer-use-preview",
+            "gpt-4.1",
+            "gpt-4o-mini",
+            "o3",
+            "ft:gpt-4.1:my-org:custom:id",
+        ];
+        let transport = CatalogTransport::new(vec![json!({"data": ids
+            .iter().map(|id| json!({"id": id})).collect::<Vec<_>>()})]);
+        let provider = HttpProvider::new(config(Protocol::OpenAiResponses), transport).unwrap();
+        let models = provider
+            .list_assistant_models(&SecretString::new("test-key"), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(models.len(), 4);
+        for id in &ids[18..] {
+            assert!(models.iter().any(|model| model.id == *id));
+        }
+    }
+
+    #[test]
+    fn assistant_catalog_prioritizes_selected_model_then_aliases_and_recent_generations() {
+        let ids = [
+            "gpt-9-2026-01-02",
+            "gpt-9",
+            "gpt-10",
+            "gpt-8-2025-01-01",
+            "o3",
+        ];
+        let transport = CatalogTransport::new(vec![json!({"data": ids
+            .iter().map(|id| json!({"id": id})).collect::<Vec<_>>()})]);
+        let mut profile = config(Protocol::OpenAiResponses);
+        profile.model = "gpt-8-2025-01-01".into();
+        let provider = HttpProvider::new(profile, transport).unwrap();
+        let models = provider
+            .list_assistant_models(&SecretString::new("test-key"), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "gpt-8-2025-01-01",
+                "gpt-10",
+                "gpt-9",
+                "o3",
+                "gpt-9-2026-01-02"
+            ]
+        );
+    }
+
+    #[test]
+    fn compatible_catalog_preserves_custom_chat_and_vision_names() {
+        let ids = [
+            "my-company/writer-2",
+            "my-company/vision-10",
+            "my-company/vision-2",
+            "Qwen/Qwen3-Embedding-8B",
+            "nomic-embed-text-v1.5",
+            "BAAI/bge-m3",
+            "my-company/reranker-1",
+        ];
+        let transport = CatalogTransport::new(vec![json!({"data": ids
+            .iter().map(|id| json!({"id": id})).collect::<Vec<_>>()})]);
+        let provider = HttpProvider::new(config(Protocol::OpenAiCompatible), transport).unwrap();
+        let models = provider
+            .list_assistant_models(&SecretString::new("test-key"), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "my-company/vision-2",
+                "my-company/vision-10",
+                "my-company/writer-2"
+            ]
+        );
+        // A configured ID absent from discovery is not advertised as available.
+        assert!(!models.iter().any(|model| model.id == "configured-model"));
+    }
+
+    #[test]
+    fn plan_catalog_preserves_provider_order_and_visibility() {
+        let transport = CatalogTransport::new(vec![json!({"models": [
+            {"slug": "z-recommended", "visibility": "list"},
+            {"slug": "a-alternative", "visibility": "list"},
+            {"slug": "hidden-model", "visibility": "hidden"}
+        ]})]);
+        let mut profile = config(Protocol::ChatGptPlan);
+        profile.base_url = "https://api.openai.com/v1".into();
+        profile.model = "hidden-model".into();
+        let provider = HttpProvider::new(profile, transport).unwrap();
+        let models = provider
+            .list_assistant_models(&SecretString::new("test-key"), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["z-recommended", "a-alternative"]
+        );
     }
 
     #[test]

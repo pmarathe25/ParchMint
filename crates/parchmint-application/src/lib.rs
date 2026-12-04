@@ -1423,6 +1423,39 @@ impl NativeProjectCommandDispatcher {
     ) -> Result<(), ApplicationError> {
         project.validate()?;
         let mut state = lock(&self.state)?;
+        self.replace_project_state(&mut state, project, documents)
+    }
+
+    pub(crate) fn replace_unmodified_project<T, E: From<ApplicationError>>(
+        &self,
+        expected_generation: (u64, u64),
+        project: Project,
+        documents: Vec<DocumentSnapshot>,
+        commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        project.validate().map_err(ApplicationError::from)?;
+        let mut state = lock(&self.state)?;
+        if !state.dirty.is_empty()
+            || (state.mutation_generation, state.restore_epoch) != expected_generation
+        {
+            return Err(ApplicationError::StaleSaveAcknowledgement.into());
+        }
+        let result = commit()?;
+        self.replace_project_state(&mut state, project, documents)?;
+        Ok(result)
+    }
+
+    pub(crate) fn authored_generation(&self) -> Result<(u64, u64), ApplicationError> {
+        let state = lock(&self.state)?;
+        Ok((state.mutation_generation, state.restore_epoch))
+    }
+
+    fn replace_project_state(
+        &self,
+        state: &mut DispatcherState,
+        project: Project,
+        documents: Vec<DocumentSnapshot>,
+    ) -> Result<(), ApplicationError> {
         self.documents.replace_documents(documents)?;
         state.project = project;
         state.restore_epoch = state.restore_epoch.wrapping_add(1);

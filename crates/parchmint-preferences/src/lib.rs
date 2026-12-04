@@ -112,6 +112,9 @@ impl Default for ApplicationPreferences {
 /// Default model when switching from the built-in OpenAI default.
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-6";
 
+/// Maximum UTF-8 bytes retained for each complete assistant system prompt.
+pub const MAX_ASSISTANT_SYSTEM_PROMPT_BYTES: usize = 32 * 1024;
+
 /// Provider configuration shared across projects; it must never contain a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -123,6 +126,9 @@ pub struct AssistantPreferences {
     pub compatible_function_tools: bool,
     /// Opt in only for endpoints that implement Chat Completions streaming.
     pub compatible_streaming: bool,
+    /// None uses the shipped prompt; Some replaces it in full, without trimming.
+    pub ask_system_prompt: Option<String>,
+    pub research_system_prompt: Option<String>,
     /// Opaque OS-store entry; never an API key.
     pub credential_reference: Option<String>,
     /// Digest binding the entry to a provider and normalized endpoint.
@@ -153,6 +159,8 @@ impl Default for AssistantPreferences {
             authentication: AssistantAuthentication::ApiKey,
             compatible_function_tools: false,
             compatible_streaming: false,
+            ask_system_prompt: None,
+            research_system_prompt: None,
             credential_reference: None,
             credential_binding: None,
             chatgpt_credential_reference: None,
@@ -182,6 +190,23 @@ pub struct ChatGptAccountChoice {
 }
 
 impl AssistantPreferences {
+    pub fn validate_system_prompts(&self) -> Result<(), String> {
+        for (mode, prompt) in [
+            ("Ask", &self.ask_system_prompt),
+            ("Research", &self.research_system_prompt),
+        ] {
+            if prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.len() > MAX_ASSISTANT_SYSTEM_PROMPT_BYTES)
+            {
+                return Err(format!(
+                    "{mode} system prompt exceeds the 32 KiB limit. Shorten it before saving."
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn chatgpt_account_choices(&self) -> Vec<ChatGptAccountChoice> {
         let mut choices = self
             .chatgpt_accounts
@@ -265,7 +290,7 @@ pub struct PreferenceSnapshot {
 /// A single application-only preference change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreferenceCommand {
-    SetAssistant(AssistantPreferences),
+    SetAssistant(Box<AssistantPreferences>),
     SetAppearance(AppearanceMode),
     SetReducedMotion(bool),
     SetUiZoom(u16),
@@ -300,6 +325,7 @@ pub enum PreferenceError {
         reason: String,
     },
     InvalidKeybindings(String),
+    InvalidAssistantSettings(String),
     NotInitialized,
 }
 
@@ -329,6 +355,7 @@ impl fmt::Display for PreferenceError {
                 path.display()
             ),
             Self::InvalidKeybindings(reason) => formatter.write_str(reason),
+            Self::InvalidAssistantSettings(reason) => formatter.write_str(reason),
             Self::NotInitialized => formatter.write_str("appearance controller is not initialized"),
         }
     }
@@ -449,6 +476,11 @@ impl FilePreferenceStore {
                     .map_err(|error| self.unreadable(error.to_string()))?;
                 validate_keybindings(&stored.preferences.keybindings)
                     .map_err(|error| self.unreadable(error))?;
+                stored
+                    .preferences
+                    .assistant
+                    .validate_system_prompts()
+                    .map_err(|error| self.unreadable(error))?;
                 Ok(PreferenceSnapshot {
                     revision: stored.revision,
                     values: stored.preferences,
@@ -477,6 +509,10 @@ impl FilePreferenceStore {
 
         validate_keybindings(&preferences.keybindings)
             .map_err(PreferenceError::InvalidKeybindings)?;
+        preferences
+            .assistant
+            .validate_system_prompts()
+            .map_err(PreferenceError::InvalidAssistantSettings)?;
         let snapshot = PreferenceSnapshot {
             revision: current.revision.next(),
             values: preferences.clone(),
@@ -642,6 +678,10 @@ impl PreferenceService for PreferenceCoordinator {
             apply_command(&mut values, command);
             validate_keybindings(&values.keybindings)
                 .map_err(PreferenceError::InvalidKeybindings)?;
+            values
+                .assistant
+                .validate_system_prompts()
+                .map_err(PreferenceError::InvalidAssistantSettings)?;
             let snapshot = store.compare_and_save(expected, &values).await?;
             *state.lock().expect("preference coordinator mutex poisoned") = Some(snapshot.clone());
             coordinator.publish(PreferenceChange {
@@ -663,7 +703,7 @@ impl PreferenceService for PreferenceCoordinator {
 
 fn apply_command(values: &mut ApplicationPreferences, command: PreferenceCommand) {
     match command {
-        PreferenceCommand::SetAssistant(assistant) => values.assistant = assistant,
+        PreferenceCommand::SetAssistant(assistant) => values.assistant = *assistant,
         PreferenceCommand::SetKeybindings(bindings) => values.keybindings = bindings,
         PreferenceCommand::SetUiZoom(value) => values.ui_zoom_percent = value.clamp(75, 150),
         PreferenceCommand::SetReducedMotion(value) => values.reduced_motion = value,

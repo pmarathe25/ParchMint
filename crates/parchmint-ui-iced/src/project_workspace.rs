@@ -3032,6 +3032,7 @@ pub enum HistoryCheckpointCategory {
     StructuralChange,
     NamedSnapshot,
     Restoration,
+    Combined,
 }
 
 impl HistoryCheckpointCategory {
@@ -3042,6 +3043,7 @@ impl HistoryCheckpointCategory {
             Self::StructuralChange => "Project change",
             Self::NamedSnapshot => "Named snapshot",
             Self::Restoration => "Restoration",
+            Self::Combined => "Combined checkpoint",
         }
     }
 }
@@ -3228,6 +3230,7 @@ pub struct HistoryState {
     active_document_filter: Option<String>,
     pub(crate) group_filter: Option<String>,
     selected_checkpoint_id: Option<String>,
+    selected_original: bool,
     preview: Option<HistoryPreviewData>,
     current_document: Option<HistoryCurrentDocument>,
     comparison: Option<HistoryComparison>,
@@ -3426,6 +3429,10 @@ impl HistoryState {
 
     pub fn selected_checkpoint_id(&self) -> Option<&str> {
         self.selected_checkpoint_id.as_deref()
+    }
+
+    pub(crate) fn is_original_selected(&self) -> bool {
+        self.selected_original
     }
 
     pub fn preview(&self) -> Option<&HistoryPreviewData> {
@@ -4605,6 +4612,13 @@ pub(crate) struct AssistantTurn {
     pub(crate) result: parchmint_ui_api::AssistantWorkflowResult,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct AssistantSelectionAttachment {
+    pub(crate) selected: parchmint_ui_api::AssistantSelectedText,
+    pub(crate) session: parchmint_editor_api::SharedEditorSession,
+    pub(crate) range: parchmint_editor_api::EditorSelection,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AssistantThread {
     /// Mode of the next request, independent of conversation identity.
@@ -4614,6 +4628,10 @@ pub(crate) struct AssistantThread {
     pub(crate) auto_title: bool,
     pub(crate) menu_open: bool,
     pub(crate) list_open: bool,
+    pub(crate) conversation_search: String,
+    pub(crate) conversation_menu: Option<String>,
+    pub(crate) conversation_menu_point: Option<iced::Point>,
+    pub(crate) selection_attachment: Option<AssistantSelectionAttachment>,
     pub(crate) renaming: bool,
     pub(crate) rename_draft: String,
     pub(crate) confirming_delete: bool,
@@ -4621,7 +4639,13 @@ pub(crate) struct AssistantThread {
     pub(crate) draft_editor: text_editor::Content,
     draft_undo: Vec<AssistantDraftRevision>,
     draft_redo: Vec<AssistantDraftRevision>,
+    pub(crate) prompt_history: Vec<String>,
+    prompt_browse: Option<(usize, AssistantDraftRevision)>,
     pub(crate) turns: Vec<AssistantTurn>,
+    /// Session-local presentation window; zero from Default means the first page.
+    pub(crate) presentation_turn_limit: usize,
+    pub(crate) history_away_from_latest: bool,
+    pub(crate) history_scroll_request: u64,
     pub(crate) pending: Option<AssistantPending>,
     /// Transient output for this request, never part of saved conversations.
     pub(crate) progress: std::sync::Arc<std::sync::Mutex<String>>,
@@ -4639,6 +4663,9 @@ pub(crate) struct AssistantThread {
     pub(crate) excluded_context: BTreeSet<String>,
     pub(crate) context_scope: Option<String>,
     pub(crate) selection_only: bool,
+    pub(crate) reference_selected: usize,
+    pub(crate) reference_dismissed: bool,
+    pub(crate) reference_menu: Option<(String, iced::Point)>,
     /// One-request consent; never persisted or inherited by a new conversation.
     pub(crate) explicit_notes: Option<parchmint_ui_api::AssistantExplicitNotes>,
     pub(crate) research_import: Option<ResearchImportDraft>,
@@ -4682,11 +4709,119 @@ fn research_import_nonce() -> [u8; 16] {
 }
 
 impl AssistantThread {
+    pub(crate) fn follow_latest(&mut self) {
+        self.history_away_from_latest = false;
+        self.history_scroll_request = self.history_scroll_request.saturating_add(1);
+    }
+
+    pub(crate) fn append_turn(&mut self, turn: AssistantTurn) {
+        if self.history_away_from_latest {
+            // Keep the first mounted reply while the author reads older context.
+            self.presentation_turn_limit = self.presentation_turn_limit.max(20).saturating_add(1);
+        }
+        self.turns.push(turn);
+    }
+
+    pub(crate) fn visible_turn_start(&self) -> usize {
+        self.turns
+            .len()
+            .saturating_sub(self.presentation_turn_limit.max(20))
+    }
+
+    /// Record accepted requests, including requests subsequently cancelled or failed.
+    pub(crate) fn record_prompt(&mut self, prompt: &str) {
+        if prompt.trim().is_empty() || prompt.len() > ASSISTANT_DRAFT_HISTORY_BYTES {
+            return;
+        }
+        if self.prompt_history.last().is_none_or(|last| last != prompt) {
+            self.prompt_history.push(prompt.to_owned());
+        }
+        while self.prompt_history.len() > 64
+            || self.prompt_history.iter().map(String::len).sum::<usize>()
+                > ASSISTANT_DRAFT_HISTORY_BYTES
+        {
+            self.prompt_history.remove(0);
+        }
+        self.prompt_browse = None;
+    }
+
+    /// Absolute document boundaries deliberately leave wrapped/multiline navigation alone.
+    pub(crate) fn can_browse_prompt(&self, direction: i32) -> bool {
+        let cursor = self.draft_editor.cursor();
+        if cursor.selection.is_some() || self.prompt_history.is_empty() {
+            return false;
+        }
+        if direction < 0 {
+            cursor.position.line == 0 && cursor.position.column == 0
+        } else {
+            self.prompt_browse.is_some()
+                && cursor.position.line == self.draft.split('\n').count() - 1
+                && cursor.position.column
+                    == self.draft.rsplit('\n').next().unwrap_or_default().len()
+        }
+    }
+
+    fn browse_prompt(&mut self, direction: i32) {
+        if !self.can_browse_prompt(direction) {
+            return;
+        }
+        let (index, scratch) = self.prompt_browse.take().unwrap_or_else(|| {
+            (
+                self.prompt_history.len(),
+                AssistantDraftRevision {
+                    text: self.draft.clone(),
+                    cursor: self.draft_editor.cursor(),
+                },
+            )
+        });
+        let next = if direction < 0 {
+            index.saturating_sub(1)
+        } else {
+            index + 1
+        };
+        let (value, cursor) = if next >= self.prompt_history.len() {
+            (scratch.text, scratch.cursor)
+        } else {
+            let value = self.prompt_history[next].clone();
+            let line = if direction < 0 {
+                0
+            } else {
+                value.split('\n').count() - 1
+            };
+            let column = if direction < 0 {
+                0
+            } else {
+                value.rsplit('\n').next().unwrap_or_default().len()
+            };
+            self.prompt_browse = Some((next, scratch));
+            (
+                value,
+                text_editor::Cursor {
+                    position: text_editor::Position { line, column },
+                    selection: None,
+                },
+            )
+        };
+        remember_assistant_draft(
+            &mut self.draft_undo,
+            &self.draft,
+            self.draft_editor.cursor(),
+        );
+        self.draft_redo.clear();
+        self.draft = value;
+        self.draft_editor = text_editor::Content::with_text(&self.draft);
+        self.draft_editor.move_to(cursor);
+        self.explicit_notes = None;
+        self.reference_selected = 0;
+        self.reference_dismissed = true;
+    }
+
     fn new() -> Self {
         Self {
             id: stable_id_string(&research_import_nonce()),
             title: "New conversation".to_owned(),
             auto_title: true,
+            presentation_turn_limit: 20,
             ..Self::default()
         }
     }
@@ -4719,6 +4854,7 @@ impl AssistantThread {
     }
 
     pub(crate) fn clear_draft(&mut self) {
+        self.prompt_browse = None;
         self.draft.clear();
         self.draft_editor = text_editor::Content::new();
         self.draft_undo.clear();
@@ -4761,6 +4897,118 @@ fn remember_assistant_draft(
 pub(crate) struct AssistantConversationChoice {
     pub(crate) id: String,
     pub(crate) label: String,
+    pub(crate) preview: String,
+    pub(crate) pending: bool,
+}
+
+/// Local topic labels avoid sending an extra request just to name a conversation.
+pub(crate) fn assistant_topic_title(
+    prompt: &str,
+    answer: &str,
+    context_title: Option<&str>,
+) -> String {
+    let heading = answer
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| {
+            let line = line.trim();
+            line.starts_with('#')
+                .then(|| line.trim_start_matches('#').trim().trim_matches('*').trim())
+        })
+        .filter(|heading| {
+            !heading.is_empty()
+                && !matches!(
+                    heading.to_ascii_lowercase().as_str(),
+                    "answer" | "summary" | "research" | "response" | "overview"
+                )
+        });
+    let mut topic = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    for _ in 0..5 {
+        let lower = topic.to_ascii_lowercase();
+        let prefix = [
+            "please ",
+            "can you ",
+            "could you ",
+            "would you ",
+            "will you ",
+            "help me ",
+            "i'd like you to ",
+            "i want you to ",
+            "tell me about ",
+            "give me a summary of ",
+            "summarize ",
+            "explain ",
+        ]
+        .into_iter()
+        .find(|prefix| lower.starts_with(prefix));
+        if let Some(prefix) = prefix {
+            topic = topic[prefix.len()..].trim().to_owned();
+        } else {
+            break;
+        }
+    }
+    topic = topic
+        .trim_matches(|character: char| {
+            character.is_whitespace() || matches!(character, '?' | '!' | '.' | ':' | '#')
+        })
+        .to_owned();
+    let words = topic
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let generic = !words.is_empty()
+        && words.len() <= 6
+        && words.iter().all(|word| {
+            [
+                "this",
+                "here",
+                "document",
+                "notes",
+                "selection",
+                "it",
+                "my",
+                "what",
+                "happens",
+                "about",
+                "tell",
+                "me",
+                "the",
+                "selected",
+            ]
+            .contains(&word.as_str())
+                || word.starts_with('@')
+        });
+    let candidate = heading.map(str::to_owned).unwrap_or_else(|| {
+        if generic && let Some(title) = context_title.filter(|title| !title.trim().is_empty()) {
+            return title.to_owned();
+        }
+        topic
+    });
+    let mut title = String::new();
+    for word in candidate.split_whitespace().take(7) {
+        let separator = usize::from(!title.is_empty());
+        if title.chars().count() + separator + word.chars().count() > 48 {
+            break;
+        }
+        if separator != 0 {
+            title.push(' ');
+        }
+        title.push_str(word);
+    }
+    if title.is_empty() {
+        title = candidate.chars().take(48).collect();
+    }
+    if title.trim().is_empty() {
+        return "New conversation".into();
+    }
+    let mut characters = title.chars();
+    let initial = characters
+        .next()
+        .unwrap()
+        .to_uppercase()
+        .collect::<String>();
+    format!("{initial}{}", characters.as_str())
 }
 
 /// Ephemeral origin for a citation jump; never saved with conversations.
@@ -4818,6 +5066,7 @@ pub(crate) struct ResearchImportDraft {
     pub(crate) parent_id: String,
     pub(crate) question: String,
     pub(crate) answer: String,
+    pub(crate) answer_editor: text_editor::Content,
     pub(crate) sources: Vec<parchmint_assistant_api::WebCitation>,
     pub(crate) form: ResearchImportForm,
     pub(crate) retrieved_at: u64,
@@ -4871,6 +5120,7 @@ fn restore_research_import(
         title: draft.title,
         parent_id: draft.parent_id,
         question: draft.question,
+        answer_editor: text_editor::Content::with_text(&draft.answer),
         answer: draft.answer,
         sources: draft.sources,
         form: match draft.form {
@@ -4925,8 +5175,6 @@ pub(crate) struct AssistantEditProposal {
     pub(crate) target: parchmint_ui_api::AssistantEditProposalTarget,
     pub(crate) replacement: String,
     pub(crate) usage_warning: Option<String>,
-    pub(crate) estimated_cost_micros: Option<u64>,
-    pub(crate) estimated_period_total_micros: Option<u64>,
 }
 
 /// An in-memory password input that is redacted from message diagnostics.
@@ -4964,6 +5212,9 @@ pub struct AssistantSettingsState {
     pub(crate) error: Option<String>,
     pub(crate) edit_generation: u64,
     pub(crate) show_budget: bool,
+    pub(crate) show_system_prompt: bool,
+    pub(crate) system_prompt_mode: parchmint_assistant_api::AssistantMode,
+    pub(crate) system_prompt_editor: Option<AssistantSystemPromptEditor>,
     pub(crate) budget_draft: String,
     pub(crate) warning_draft: String,
     pub(crate) reset_draft: String,
@@ -4972,6 +5223,563 @@ pub struct AssistantSettingsState {
     pub(crate) models_loading: bool,
     pub(crate) models_error: Option<String>,
     pub(crate) model_filter: String,
+    model_catalogs: Vec<AssistantModelCatalog>,
+    model_catalog_request: Option<(u64, AssistantModelCatalogIdentity)>,
+    model_catalog_generation: u64,
+    model_catalog_settings_mode: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct AssistantSystemPromptEditor {
+    mode: parchmint_assistant_api::AssistantMode,
+    source: Option<String>,
+    pub(crate) content: text_editor::Content,
+}
+
+impl Clone for AssistantSystemPromptEditor {
+    fn clone(&self) -> Self {
+        Self {
+            mode: self.mode,
+            source: self.source.clone(),
+            content: text_editor::Content::with_text(&self.content.text()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod assistant_system_prompt_tests {
+    use super::{ProjectFixture, ProjectMessage as Msg, ProjectWorkspace};
+    use parchmint_assistant_api::{AssistantMode, default_system_prompt};
+
+    #[test]
+    fn system_prompt_editor_stages_modes_independently_and_restores_full_defaults() {
+        let mut workspace = ProjectWorkspace::from_fixture(ProjectFixture::Explorer);
+        {
+            let settings = workspace.assistant_settings_mut();
+            settings.profile.ask_system_prompt = Some(String::new());
+            settings.profile.research_system_prompt = Some("Custom Research\n".into());
+            settings.saved_profile = settings.profile.clone();
+            settings.models = vec![settings.profile.model.clone()];
+            settings.models_profile = Some(settings.profile.clone());
+        }
+        workspace.update(Msg::ToggleAssistantSystemPrompt);
+        workspace.update(Msg::EditAssistantSystemPrompt(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                std::sync::Arc::new("  My entire Ask prompt\n".into()),
+            )),
+        ));
+        let settings = workspace.assistant_settings();
+        assert_eq!(
+            settings.profile.ask_system_prompt.as_deref(),
+            Some("  My entire Ask prompt\n")
+        );
+        assert_eq!(
+            settings.saved_profile.ask_system_prompt.as_deref(),
+            Some("")
+        );
+        assert!(settings.dirty);
+        assert_eq!(settings.models_profile.as_ref(), Some(&settings.profile));
+        workspace.update(Msg::SelectAssistantSystemPrompt(AssistantMode::Research));
+        assert_eq!(
+            workspace
+                .assistant_settings()
+                .system_prompt_editor
+                .as_ref()
+                .unwrap()
+                .content
+                .text(),
+            "Custom Research\n"
+        );
+        workspace.update(Msg::RestoreAssistantSystemPrompt);
+        let settings = workspace.assistant_settings();
+        assert_eq!(settings.profile.research_system_prompt, None);
+        assert_eq!(
+            settings.saved_profile.research_system_prompt.as_deref(),
+            Some("Custom Research\n")
+        );
+        assert_eq!(
+            settings
+                .system_prompt_editor
+                .as_ref()
+                .unwrap()
+                .content
+                .text(),
+            default_system_prompt(AssistantMode::Research)
+        );
+        assert_eq!(
+            settings.profile.ask_system_prompt.as_deref(),
+            Some("  My entire Ask prompt\n")
+        );
+        workspace.update(Msg::SelectAssistantSystemPrompt(AssistantMode::Ask));
+        workspace.update(Msg::RestoreAssistantSystemPrompt);
+        assert_eq!(
+            workspace
+                .assistant_settings()
+                .system_prompt_editor
+                .as_ref()
+                .unwrap()
+                .content
+                .text(),
+            default_system_prompt(AssistantMode::Ask)
+        );
+        workspace.update(Msg::ToggleAssistantSystemPrompt);
+        assert!(
+            workspace
+                .assistant_settings()
+                .system_prompt_editor
+                .is_none(),
+            "collapsed settings release editor layout state"
+        );
+    }
+
+    #[test]
+    fn system_prompt_editor_preserves_oversized_input_and_reports_error() {
+        assert_eq!(
+            parchmint_preferences::MAX_ASSISTANT_SYSTEM_PROMPT_BYTES,
+            parchmint_assistant_api::MAX_SYSTEM_PROMPT_BYTES
+        );
+        let mut workspace = ProjectWorkspace::from_fixture(ProjectFixture::Explorer);
+        workspace.assistant_settings_mut().profile.ask_system_prompt = Some(String::new());
+        workspace.update(Msg::ToggleAssistantSystemPrompt);
+        let oversized = "x".repeat(parchmint_assistant_api::MAX_SYSTEM_PROMPT_BYTES + 1);
+        workspace.update(Msg::EditAssistantSystemPrompt(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                std::sync::Arc::new(oversized.clone()),
+            )),
+        ));
+        let settings = workspace.assistant_settings();
+        assert_eq!(
+            settings.profile.ask_system_prompt.as_ref(),
+            Some(&oversized)
+        );
+        assert_eq!(
+            settings
+                .system_prompt_editor
+                .as_ref()
+                .unwrap()
+                .content
+                .text(),
+            oversized
+        );
+        assert!(settings.error.as_deref().unwrap().contains("32 KiB"));
+        assert_eq!(settings.saved_profile.ask_system_prompt, None);
+        workspace.update(Msg::RestoreAssistantSystemPrompt);
+        assert!(workspace.assistant_settings().error.is_none());
+    }
+}
+
+const MODEL_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const MODEL_CATALOG_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_MODEL_CATALOGS: usize = 8;
+
+/// Only nonsecret connection identity affects discovery; model and budget do not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssistantModelCatalogIdentity {
+    provider: parchmint_preferences::AssistantProvider,
+    endpoint: String,
+    authentication: parchmint_preferences::AssistantAuthentication,
+    credential_reference: Option<String>,
+    credential_binding: Option<String>,
+}
+
+impl AssistantModelCatalogIdentity {
+    fn of(profile: &parchmint_preferences::AssistantPreferences) -> Self {
+        use parchmint_preferences::{AssistantAuthentication, AssistantProvider};
+        let (credential_reference, credential_binding) = match profile.authentication {
+            AssistantAuthentication::ApiKey => (
+                profile.credential_reference.clone(),
+                profile.credential_binding.clone(),
+            ),
+            AssistantAuthentication::ChatGptPlan => (
+                profile.chatgpt_credential_reference.clone(),
+                profile.chatgpt_account_binding.clone(),
+            ),
+            AssistantAuthentication::None => (None, None),
+        };
+        Self {
+            provider: profile.provider,
+            endpoint: if profile.provider == AssistantProvider::OpenAiCompatible {
+                profile.endpoint.trim().trim_end_matches('/').to_owned()
+            } else {
+                String::new()
+            },
+            authentication: profile.authentication,
+            credential_reference,
+            credential_binding,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AssistantModelCatalog {
+    identity: AssistantModelCatalogIdentity,
+    models: Vec<String>,
+    loaded_at: Option<std::time::Instant>,
+    error: Option<(std::time::Instant, String)>,
+}
+
+impl AssistantSettingsState {
+    pub(crate) fn sync_system_prompt_editor(&mut self) {
+        if !self.show_system_prompt {
+            return;
+        }
+        let source = match self.system_prompt_mode {
+            parchmint_assistant_api::AssistantMode::Research => {
+                &self.profile.research_system_prompt
+            }
+            _ => &self.profile.ask_system_prompt,
+        };
+        if self.system_prompt_editor.as_ref().is_some_and(|editor| {
+            editor.mode == self.system_prompt_mode && &editor.source == source
+        }) {
+            return;
+        }
+        let text = source.clone().unwrap_or_else(|| {
+            parchmint_assistant_api::default_system_prompt(self.system_prompt_mode)
+        });
+        self.system_prompt_editor = Some(AssistantSystemPromptEditor {
+            mode: self.system_prompt_mode,
+            source: source.clone(),
+            content: text_editor::Content::with_text(&text),
+        });
+    }
+
+    fn set_system_prompt(&mut self, value: Option<String>) {
+        let catalog_matches = self.models_profile.as_ref() == Some(&self.profile);
+        match self.system_prompt_mode {
+            parchmint_assistant_api::AssistantMode::Research => {
+                self.profile.research_system_prompt = value
+            }
+            _ => self.profile.ask_system_prompt = value,
+        }
+        if catalog_matches {
+            self.models_profile = Some(self.profile.clone());
+        }
+        self.edit_generation = self.edit_generation.saturating_add(1);
+        self.dirty = true;
+        self.error = self.profile.validate_system_prompts().err();
+    }
+
+    fn model_catalog_profile(&self) -> &parchmint_preferences::AssistantPreferences {
+        if self.model_catalog_settings_mode {
+            &self.profile
+        } else {
+            &self.saved_profile
+        }
+    }
+
+    fn present_model_catalog(
+        &mut self,
+        profile: parchmint_preferences::AssistantPreferences,
+        mut models: Vec<String>,
+    ) {
+        if let Some(index) = models.iter().position(|model| model == &profile.model) {
+            let selected = models.remove(index);
+            models.insert(0, selected);
+        }
+        self.models = models;
+        self.models_profile = Some(profile);
+    }
+
+    /// Present any matching cached choices immediately, then optionally refresh.
+    /// The returned generation belongs to one background discovery operation.
+    pub(crate) fn begin_model_catalog(
+        &mut self,
+        settings_mode: bool,
+        refresh: bool,
+        now: std::time::Instant,
+    ) -> Option<(u64, parchmint_preferences::AssistantPreferences)> {
+        self.model_catalog_settings_mode = settings_mode;
+        let profile = self.model_catalog_profile().clone();
+        let identity = AssistantModelCatalogIdentity::of(&profile);
+        let cached = self
+            .model_catalogs
+            .iter()
+            .find(|entry| entry.identity == identity)
+            .cloned();
+        self.models_error = cached
+            .as_ref()
+            .and_then(|entry| entry.error.as_ref().map(|(_, error)| error.clone()));
+        if let Some(entry) = &cached
+            && entry.loaded_at.is_some()
+        {
+            self.present_model_catalog(profile.clone(), entry.models.clone());
+        } else {
+            self.models.clear();
+            self.models_profile = None;
+        }
+        if self
+            .model_catalog_request
+            .as_ref()
+            .is_some_and(|(_, pending)| *pending == identity)
+        {
+            self.models_loading = true;
+            return None;
+        }
+        // Switching to a cached profile supersedes the old visible request too.
+        self.model_catalog_request = None;
+        self.models_loading = false;
+        if !refresh
+            && cached.as_ref().is_some_and(|entry| {
+                entry
+                    .loaded_at
+                    .is_some_and(|loaded| now.saturating_duration_since(loaded) < MODEL_CATALOG_TTL)
+                    || entry.error.as_ref().is_some_and(|(failed, _)| {
+                        now.saturating_duration_since(*failed) < MODEL_CATALOG_RETRY_DELAY
+                    })
+            })
+        {
+            return None;
+        }
+        self.model_catalog_generation = self.model_catalog_generation.saturating_add(1);
+        let generation = self.model_catalog_generation;
+        self.model_catalog_request = Some((generation, identity));
+        self.models_loading = true;
+        self.models_error = None;
+        Some((generation, profile))
+    }
+
+    pub(crate) fn finish_model_catalog(
+        &mut self,
+        generation: u64,
+        profile: &parchmint_preferences::AssistantPreferences,
+        result: Result<Vec<String>, String>,
+        now: std::time::Instant,
+    ) {
+        let identity = AssistantModelCatalogIdentity::of(profile);
+        if self.model_catalog_request.as_ref() != Some(&(generation, identity.clone())) {
+            return;
+        }
+        self.model_catalog_request = None;
+        self.models_loading = false;
+        let previous = self
+            .model_catalogs
+            .iter()
+            .position(|entry| entry.identity == identity)
+            .map(|index| self.model_catalogs.remove(index));
+        let mut entry = previous.unwrap_or_else(|| AssistantModelCatalog {
+            identity: identity.clone(),
+            models: Vec::new(),
+            loaded_at: None,
+            error: None,
+        });
+        match result {
+            Ok(models) => {
+                entry.models = models;
+                entry.loaded_at = Some(now);
+                entry.error = None;
+            }
+            Err(error) => entry.error = Some((now, error)),
+        }
+        let current = self.model_catalog_profile().clone();
+        if AssistantModelCatalogIdentity::of(&current) == identity {
+            self.models_error = entry.error.as_ref().map(|(_, error)| error.clone());
+            if entry.loaded_at.is_some() {
+                self.present_model_catalog(current, entry.models.clone());
+            } else {
+                self.models.clear();
+                self.models_profile = None;
+            }
+        }
+        if self.model_catalogs.len() == MAX_MODEL_CATALOGS {
+            self.model_catalogs.remove(0);
+        }
+        self.model_catalogs.push(entry);
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_cache_tests {
+    use super::*;
+    use parchmint_preferences::{AssistantAuthentication, AssistantProvider};
+    use std::time::{Duration, Instant};
+
+    fn populate(state: &mut AssistantSettingsState, now: Instant) {
+        let (generation, profile) = state.begin_model_catalog(false, false, now).unwrap();
+        state.finish_model_catalog(
+            generation,
+            &profile,
+            Ok(vec!["model-a".into(), "model-b".into()]),
+            now,
+        );
+    }
+
+    #[test]
+    fn repeated_opens_and_settings_model_changes_reuse_connection_catalog() {
+        let now = Instant::now();
+        let mut state = AssistantSettingsState::default();
+        state.saved_profile.model = "model-a".into();
+        state.profile = state.saved_profile.clone();
+        populate(&mut state, now);
+        assert!(
+            state
+                .begin_model_catalog(false, false, now + Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(!state.models_loading);
+        state.profile.model = "model-b".into();
+        state.profile.monthly_budget_cents += 100;
+        state.profile.compatible_streaming = true;
+        state.dirty = true;
+        assert!(
+            state
+                .begin_model_catalog(true, false, now + Duration::from_secs(2))
+                .is_none()
+        );
+        assert_eq!(state.models[0], "model-b");
+        assert_eq!(state.models_profile.as_ref(), Some(&state.profile));
+        assert!(
+            state
+                .begin_model_catalog(false, false, now + Duration::from_secs(3))
+                .is_none()
+        );
+        assert_eq!(state.models[0], "model-a");
+        assert_eq!(state.profile.model, "model-b");
+    }
+
+    #[test]
+    fn pending_discovery_follows_current_picker_context_without_starting_twice() {
+        let now = Instant::now();
+        let mut state = AssistantSettingsState::default();
+        state.saved_profile.model = "saved-model".into();
+        state.profile.model = "draft-model".into();
+        state.dirty = true;
+        let (generation, request) = state.begin_model_catalog(true, false, now).unwrap();
+        assert!(state.begin_model_catalog(false, false, now).is_none());
+        state.finish_model_catalog(
+            generation,
+            &request,
+            Ok(vec!["draft-model".into(), "saved-model".into()]),
+            now,
+        );
+        assert_eq!(state.models[0], "saved-model");
+        assert_eq!(state.models_profile.as_ref(), Some(&state.saved_profile));
+        assert_eq!(state.profile.model, "draft-model");
+    }
+
+    #[test]
+    fn plan_account_changes_do_not_reuse_another_accounts_model_access() {
+        let now = Instant::now();
+        let mut state = AssistantSettingsState::default();
+        state.saved_profile.authentication = AssistantAuthentication::ChatGptPlan;
+        state.saved_profile.chatgpt_credential_reference = Some("plan-registration".into());
+        state.saved_profile.chatgpt_account_binding = Some("account-one".into());
+        state.profile = state.saved_profile.clone();
+        populate(&mut state, now);
+        state.profile.credential_reference = Some("separate-api-key".into());
+        assert!(state.begin_model_catalog(true, false, now).is_none());
+        state.profile.chatgpt_account_binding = Some("account-two".into());
+        assert!(state.begin_model_catalog(true, false, now).is_some());
+        assert!(state.models.is_empty());
+    }
+
+    #[test]
+    fn expired_catalog_stays_visible_while_one_refresh_runs_and_errors_back_off() {
+        let now = Instant::now();
+        let mut state = AssistantSettingsState::default();
+        populate(&mut state, now);
+        let expired = now + MODEL_CATALOG_TTL;
+        let (generation, profile) = state.begin_model_catalog(false, false, expired).unwrap();
+        assert_eq!(state.models.len(), 2);
+        assert!(state.models_loading);
+        assert!(state.begin_model_catalog(true, false, expired).is_none());
+        assert!(state.begin_model_catalog(false, true, expired).is_none());
+        state.finish_model_catalog(
+            generation,
+            &profile,
+            Err("Provider temporarily unavailable".into()),
+            expired,
+        );
+        assert_eq!(state.models.len(), 2);
+        assert!(!state.models_loading);
+        assert!(state.models_error.is_some());
+        assert!(
+            state
+                .begin_model_catalog(false, false, expired + Duration::from_secs(1))
+                .is_none()
+        );
+        let (retry, profile) = state
+            .begin_model_catalog(false, true, expired + Duration::from_secs(2))
+            .unwrap();
+        state.finish_model_catalog(
+            retry,
+            &profile,
+            Ok(vec!["model-b".into()]),
+            expired + Duration::from_secs(3),
+        );
+        assert_eq!(state.models, ["model-b"]);
+        assert!(state.models_error.is_none());
+    }
+
+    #[test]
+    fn stale_provider_completion_cannot_replace_the_active_catalog_or_clear_loading() {
+        let now = Instant::now();
+        let mut state = AssistantSettingsState::default();
+        let (old_generation, old_profile) = state.begin_model_catalog(true, false, now).unwrap();
+        state.profile.provider = AssistantProvider::Anthropic;
+        let (generation, profile) = state.begin_model_catalog(true, false, now).unwrap();
+        state.finish_model_catalog(
+            old_generation,
+            &old_profile,
+            Ok(vec!["wrong-provider".into()]),
+            now,
+        );
+        assert!(state.models_loading);
+        assert!(state.models.is_empty());
+        state.profile.model = "chosen-model".into();
+        state.finish_model_catalog(
+            generation,
+            &profile,
+            Ok(vec!["other-model".into(), "chosen-model".into()]),
+            now,
+        );
+        assert_eq!(state.models[0], "chosen-model");
+        assert_eq!(state.models_profile.as_ref(), Some(&state.profile));
+    }
+
+    #[test]
+    fn connection_changes_require_discovery_and_old_identity_can_be_reused() {
+        let now = Instant::now();
+        let mut state = AssistantSettingsState::default();
+        state.saved_profile.provider = AssistantProvider::OpenAiCompatible;
+        state.saved_profile.endpoint = "http://localhost:1234/v1".into();
+        state.saved_profile.credential_reference = Some("os_first".into());
+        state.saved_profile.credential_binding = Some("binding".into());
+        state.profile = state.saved_profile.clone();
+        populate(&mut state, now);
+        let original = state.profile.clone();
+        for change in 0..5 {
+            state.profile = original.clone();
+            match change {
+                0 => state.profile.provider = AssistantProvider::Anthropic,
+                1 => state.profile.endpoint = "http://localhost:5678/v1".into(),
+                2 => state.profile.authentication = AssistantAuthentication::None,
+                3 => state.profile.credential_reference = Some("os_replacement".into()),
+                _ => state.profile.credential_binding = Some("different-binding".into()),
+            }
+            assert!(state.begin_model_catalog(true, false, now).is_some());
+            assert!(state.models.is_empty());
+            assert!(state.models_profile.is_none());
+        }
+        state.profile = original;
+        assert!(state.begin_model_catalog(true, false, now).is_none());
+        assert_eq!(state.models.len(), 2);
+        assert!(!state.models_loading);
+    }
+
+    #[test]
+    fn empty_catalogs_and_failures_are_cached_without_reopening_request_storms() {
+        let now = Instant::now();
+        let mut state = AssistantSettingsState::default();
+        let (generation, profile) = state.begin_model_catalog(false, false, now).unwrap();
+        state.finish_model_catalog(generation, &profile, Ok(Vec::new()), now);
+        assert!(state.begin_model_catalog(false, false, now).is_none());
+        let (generation, profile) = state.begin_model_catalog(false, true, now).unwrap();
+        state.finish_model_catalog(generation, &profile, Err("Access unavailable".into()), now);
+        assert!(state.begin_model_catalog(false, false, now).is_none());
+        assert!(state.models_error.is_some());
+        assert!(state.begin_model_catalog(false, true, now).is_some());
+    }
 }
 
 impl Default for AssistantSettingsState {
@@ -4992,6 +5800,9 @@ impl Default for AssistantSettingsState {
             error: None,
             edit_generation: 0,
             show_budget: false,
+            show_system_prompt: false,
+            system_prompt_mode: parchmint_assistant_api::AssistantMode::Ask,
+            system_prompt_editor: None,
             budget_draft: "80.00".into(),
             warning_draft: "60.00".into(),
             reset_draft: "1".into(),
@@ -5000,6 +5811,10 @@ impl Default for AssistantSettingsState {
             models_loading: false,
             models_error: None,
             model_filter: String::new(),
+            model_catalogs: Vec::new(),
+            model_catalog_request: None,
+            model_catalog_generation: 0,
+            model_catalog_settings_mode: false,
         }
     }
 }
@@ -5043,6 +5858,19 @@ pub enum ProjectMessage {
         id: String,
     },
     ToggleAssistantConversationList(AssistantDockTab),
+    SetAssistantConversationSearch(String),
+    SetAssistantConversationRowMenu(Option<String>),
+    OpenAssistantConversationRowMenu {
+        id: String,
+        point: iced::Point,
+    },
+    ClearAssistantSelectionAttachment,
+    DraftResearchNote {
+        conversation_id: String,
+    },
+    BeginAssistantConversationRenameById(String),
+    BeginAssistantConversationDeleteById(String),
+    CancelAssistantConversationAction(String),
     ToggleAssistantConversationMenu(AssistantDockTab),
     BeginAssistantConversationRename(AssistantDockTab),
     SetAssistantConversationName {
@@ -5075,6 +5903,28 @@ pub enum ProjectMessage {
         conversation_id: String,
         action: text_editor::Action,
     },
+    BrowseAssistantPrompt {
+        tab: AssistantDockTab,
+        conversation_id: String,
+        direction: i32,
+    },
+    BeginAssistantReference,
+    MoveAssistantReference(i32),
+    DismissAssistantReference,
+    AttachAssistantReference(String),
+    ApplyResearchEdit {
+        conversation_id: String,
+        turn: usize,
+    },
+    DiscardResearchEdit {
+        conversation_id: String,
+        turn: usize,
+    },
+    OpenAssistantReferenceMenu {
+        node: String,
+        point: iced::Point,
+    },
+    CloseAssistantReferenceMenu,
     UndoAssistantDraft {
         tab: AssistantDockTab,
         conversation_id: String,
@@ -5083,6 +5933,14 @@ pub enum ProjectMessage {
     ToggleAssistantContext {
         tab: AssistantDockTab,
         turn: usize,
+    },
+    ShowEarlierAssistantTurns {
+        conversation_id: String,
+    },
+    ScrollEarlierAssistantTurns {
+        conversation_id: String,
+        rendered_limit: usize,
+        scroll_request: u64,
     },
     ToggleCheckFinding {
         conversation_id: String,
@@ -5133,6 +5991,14 @@ pub enum ProjectMessage {
         tab: AssistantDockTab,
         conversation_id: String,
     },
+    SetAssistantHistoryAway {
+        conversation_id: String,
+        scroll_request: u64,
+        away: bool,
+    },
+    JumpToLatestAssistant {
+        conversation_id: String,
+    },
     CancelAssistant {
         tab: AssistantDockTab,
         conversation_id: String,
@@ -5148,6 +6014,7 @@ pub enum ProjectMessage {
     BeginManualResearchImport,
     SetResearchSourceUrl(String),
     SetResearchImportTitle(String),
+    EditResearchImportBody(text_editor::Action),
     SetResearchImportDestination(String),
     SetResearchImportForm(ResearchImportForm),
     SelectResearchOriginal(usize),
@@ -5157,6 +6024,10 @@ pub enum ProjectMessage {
     SetAssistantProvider(parchmint_preferences::AssistantProvider),
     SetAssistantModel(String),
     SetAssistantModelPickerOpen(bool),
+    SetAssistantSettingsModelPickerOpen(bool),
+    RefreshAssistantModels {
+        settings_mode: bool,
+    },
     ChooseAssistantModel(String),
     FilterAssistantModels(String),
     SetAssistantEndpoint(String),
@@ -5175,6 +6046,10 @@ pub enum ProjectMessage {
     SaveAssistantSettings,
     RemoveAssistantKey,
     ToggleAssistantBudget,
+    ToggleAssistantSystemPrompt,
+    SelectAssistantSystemPrompt(parchmint_assistant_api::AssistantMode),
+    EditAssistantSystemPrompt(text_editor::Action),
+    RestoreAssistantSystemPrompt,
     SetAssistantBudget(String),
     SetAssistantWarning(String),
     SetAssistantResetDay(String),
@@ -5384,6 +6259,7 @@ pub enum ProjectMessage {
     ToggleHistorySection(String),
     SetHistoryScroll(f32),
     SelectHistoryCheckpoint(String),
+    SelectHistoryOriginal(String),
     SetNamedSnapshotDraft(String),
     RequestNamedSnapshot(String),
     RequestHistoryRestore {
@@ -6734,6 +7610,68 @@ impl ProjectWorkspace {
         self.assistant_threads.get(&AssistantDockTab::Ask)
     }
 
+    /// The unfinished @ token at the caret; offsets are UTF-8 byte boundaries.
+    pub(crate) fn assistant_reference_query(&self) -> Option<(std::ops::Range<usize>, String)> {
+        let thread = self.assistant_thread(self.assistant_tab)?;
+        if thread.reference_dismissed {
+            return None;
+        }
+        let cursor = thread.draft_editor.cursor();
+        if cursor.selection.is_some() {
+            return None;
+        }
+        let line = thread.draft.split('\n').nth(cursor.position.line)?;
+        let column = cursor.position.column.min(line.len());
+        let prefix = line.get(..column)?;
+        let start = prefix.rfind('@')?;
+        if start > 0 && !prefix[..start].ends_with(char::is_whitespace) {
+            return None;
+        }
+        let query = &prefix[start + 1..];
+        if query.len() > 100 || query.contains(['@', '\n']) {
+            return None;
+        }
+        let offset = thread
+            .draft
+            .split_inclusive('\n')
+            .take(cursor.position.line)
+            .map(str::len)
+            .sum::<usize>();
+        Some((offset + start..offset + column, query.to_lowercase()))
+    }
+
+    pub(crate) fn assistant_reference_choices(&self) -> Vec<(String, String, bool)> {
+        let Some((_, query)) = self.assistant_reference_query() else {
+            return Vec::new();
+        };
+        self.explorer
+            .nodes
+            .values()
+            .filter(|node| {
+                node.kind != HierarchyNodeKind::Root && node.title.to_lowercase().contains(&query)
+            })
+            .filter(|node| self.explorer.title(&node.section_id) != Some("Unfiled"))
+            .take(8)
+            .map(|node| {
+                let section = self.explorer.title(&node.section_id).unwrap_or("");
+                let parent = node
+                    .parent
+                    .as_deref()
+                    .filter(|id| *id != node.section_id)
+                    .and_then(|id| self.explorer.title(id));
+                let label = parent.map_or_else(
+                    || format!("{} · {section}", node.title),
+                    |parent| format!("{} · {section} / {parent}", node.title),
+                );
+                (
+                    node.id.clone(),
+                    label,
+                    node.kind == HierarchyNodeKind::Group,
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn assistant_return(&self) -> Option<&AssistantReturnLocation> {
         self.assistant_return.as_ref()
     }
@@ -7039,29 +7977,27 @@ impl ProjectWorkspace {
         Some(record)
     }
 
-    pub(crate) fn saved_check_decision(
-        &self,
-        conversation_id: &str,
-        turn: usize,
-        finding: usize,
-    ) -> Option<parchmint_domain::ContinuityDecision> {
-        let candidate = self.build_check_decision(
-            conversation_id,
-            turn,
-            finding,
-            parchmint_domain::ContinuityDecision::Intentional,
-            false,
-        )?;
-        self.continuity_decisions
-            .get(&candidate.id)
-            .map(|record| record.decision)
+    pub(crate) fn assistant_conversation(&self, id: &str) -> Option<&AssistantThread> {
+        self.assistant_threads
+            .get(&AssistantDockTab::Ask)
+            .filter(|thread| thread.id == id)
+            .or_else(|| {
+                self.assistant_archived_threads
+                    .get(id)
+                    .map(|(_, thread)| thread)
+            })
     }
 
     pub(crate) fn assistant_conversation_choices(
         &self,
         _tab: AssistantDockTab,
     ) -> Vec<AssistantConversationChoice> {
-        self.assistant_threads
+        let active = self
+            .assistant_threads
+            .get(&AssistantDockTab::Ask)
+            .map(|thread| thread.id.as_str());
+        let mut choices = self
+            .assistant_threads
             .get(&AssistantDockTab::Ask)
             .into_iter()
             .chain(
@@ -7069,15 +8005,120 @@ impl ProjectWorkspace {
                     .values()
                     .map(|(_, thread)| thread),
             )
-            .map(|thread| AssistantConversationChoice {
-                id: thread.id.clone(),
-                label: if thread.pending.is_some() {
-                    format!("{} · …", thread.title)
+            .map(|thread| {
+                let preview = if !thread.draft.trim().is_empty() {
+                    format!("Draft: {}", thread.draft.trim())
+                } else if let Some(pending) = &thread.pending {
+                    pending.prompt.clone()
+                } else if let Some(turn) = thread.turns.last() {
+                    turn.question.clone()
                 } else {
-                    thread.title.clone()
-                },
+                    String::new()
+                };
+                AssistantConversationChoice {
+                    id: thread.id.clone(),
+                    label: thread.title.clone(),
+                    preview: preview
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(100)
+                        .collect(),
+                    pending: thread.pending.is_some(),
+                }
+            })
+            .collect::<Vec<_>>();
+        choices.sort_by(|left, right| {
+            (Some(right.id.as_str()) == active)
+                .cmp(&(Some(left.id.as_str()) == active))
+                .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        choices
+    }
+
+    /// Escape dismisses row editing before leaving the full Conversations view.
+    /// Returns whether the list remains open; None means this view was not open.
+    pub(crate) fn dismiss_assistant_conversations(&mut self) -> Option<bool> {
+        if !self
+            .assistant_thread(self.assistant_tab)
+            .is_some_and(|thread| thread.list_open)
+        {
+            return None;
+        }
+        let has_action = self
+            .assistant_thread(self.assistant_tab)
+            .is_some_and(|thread| thread.conversation_menu.is_some())
+            || self
+                .assistant_conversation_choices(self.assistant_tab)
+                .iter()
+                .any(|choice| {
+                    self.assistant_conversation(&choice.id)
+                        .is_some_and(|thread| thread.renaming || thread.confirming_delete)
+                });
+        if has_action {
+            for thread in self.assistant_threads.values_mut().chain(
+                self.assistant_archived_threads
+                    .values_mut()
+                    .map(|(_, thread)| thread),
+            ) {
+                thread.renaming = false;
+                thread.confirming_delete = false;
+            }
+            self.assistant_thread_mut(self.assistant_tab)
+                .conversation_menu = None;
+            Some(true)
+        } else {
+            self.assistant_thread_mut(self.assistant_tab).list_open = false;
+            Some(false)
+        }
+    }
+
+    pub(crate) fn assistant_conversation_search_results(&self) -> Vec<AssistantConversationChoice> {
+        let query = self
+            .assistant_thread(self.assistant_tab())
+            .map(|thread| thread.conversation_search.trim().to_lowercase())
+            .unwrap_or_default();
+        self.assistant_conversation_choices(self.assistant_tab())
+            .into_iter()
+            .filter(|choice| {
+                query.is_empty()
+                    || choice.label.to_lowercase().contains(&query)
+                    || choice.preview.to_lowercase().contains(&query)
             })
             .collect()
+    }
+
+    pub(crate) fn update_assistant_auto_title(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        answer: &str,
+        context_title: Option<&str>,
+    ) {
+        if !self
+            .assistant_conversation(id)
+            .is_some_and(|thread| thread.auto_title && thread.turns.is_empty())
+        {
+            return;
+        }
+        let base = assistant_topic_title(prompt, answer, context_title);
+        let existing = self
+            .assistant_conversation_choices(AssistantDockTab::Ask)
+            .into_iter()
+            .filter(|choice| choice.id != id)
+            .map(|choice| choice.label)
+            .collect::<BTreeSet<_>>();
+        let mut title = base.clone();
+        let mut suffix = 2;
+        while existing.contains(&title) {
+            title = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        if let Some(thread) = self.assistant_thread_by_id_mut(AssistantDockTab::Ask, id) {
+            thread.title = title;
+        }
     }
 
     pub(crate) fn assistant_history_error(&self) -> Option<&str> {
@@ -7164,6 +8205,7 @@ impl ProjectWorkspace {
                         active,
                         research_import: thread.research_import.as_ref().map(save_research_import),
                         draft: thread.draft.clone(),
+                        prompt_history: thread.prompt_history.clone(),
                         turns: thread
                             .turns
                             .iter()
@@ -7201,7 +8243,52 @@ impl ProjectWorkspace {
         let mut archived = BTreeMap::new();
         let mut ids = BTreeSet::new();
         let mut active_selected = false;
-        for saved in snapshot.threads {
+        // Preserve manual names exactly and reserve them before refining any
+        // automatically named history, regardless of saved ordering.
+        let mut titles = snapshot
+            .threads
+            .iter()
+            .filter(|saved| !saved.auto_title || saved.turns.is_empty())
+            .map(|saved| {
+                if saved.title.trim().is_empty() {
+                    "New conversation".to_owned()
+                } else {
+                    saved.title.clone()
+                }
+            })
+            .collect::<BTreeSet<_>>();
+        let mut automatic = snapshot
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, saved)| saved.auto_title && !saved.turns.is_empty())
+            .collect::<Vec<_>>();
+        automatic.sort_by(|(left_index, left), (right_index, right)| {
+            left.id
+                .cmp(&right.id)
+                .then_with(|| left_index.cmp(right_index))
+        });
+        let mut refined_titles = BTreeMap::new();
+        for (index, saved) in automatic {
+            let first = &saved.turns[0];
+            let context_title = first
+                .result
+                .context
+                .iter()
+                .find(|source| source.section != parchmint_assistant_api::ProjectSection::Notes)
+                .map(|source| source.title.as_str());
+            let base =
+                assistant_topic_title(&first.question, &first.result.response.text, context_title);
+            let mut title = base.clone();
+            let mut suffix = 2;
+            while titles.contains(&title) {
+                title = format!("{base} ({suffix})");
+                suffix += 1;
+            }
+            titles.insert(title.clone());
+            refined_titles.insert(index, title);
+        }
+        for (index, saved) in snapshot.threads.into_iter().enumerate() {
             let tab = match saved.mode {
                 AssistantMode::Ask => AssistantDockTab::Ask,
                 AssistantMode::Check => AssistantDockTab::Check,
@@ -7209,13 +8296,40 @@ impl ProjectWorkspace {
             };
             let interrupted = !saved.interrupted_prompts.is_empty();
             let legacy = saved.id.is_empty();
+            let title = refined_titles.remove(&index).unwrap_or_else(|| {
+                if saved.title.trim().is_empty() {
+                    "New conversation".to_owned()
+                } else {
+                    saved.title.clone()
+                }
+            });
+            let mut prompt_history = AssistantThread::default();
+            if saved.prompt_history.is_empty() {
+                // Older files did not retain the ordering of interrupted requests.
+                for prompt in saved
+                    .turns
+                    .iter()
+                    .map(|turn| &turn.question)
+                    .chain(&saved.interrupted_prompts)
+                {
+                    prompt_history.record_prompt(prompt);
+                }
+            } else {
+                for prompt in &saved.prompt_history {
+                    prompt_history.record_prompt(prompt);
+                }
+            }
             let thread = AssistantThread {
-                mode: tab,
+                mode: if tab == AssistantDockTab::Check { AssistantDockTab::Ask } else { tab },
                 id: if saved.id.is_empty() { stable_id_string(&research_import_nonce()) } else { saved.id },
-                title: if saved.title.trim().is_empty() { "New conversation".to_owned() } else { saved.title },
+                title,
                 auto_title: saved.auto_title || legacy,
                 menu_open: false,
                 list_open: false,
+                conversation_search: String::new(),
+                conversation_menu: None,
+            conversation_menu_point: None,
+            selection_attachment: None,
                 renaming: false,
                 rename_draft: String::new(),
                 confirming_delete: false,
@@ -7223,6 +8337,11 @@ impl ProjectWorkspace {
                 draft: saved.draft,
                 draft_undo: Vec::new(),
                 draft_redo: Vec::new(),
+                prompt_history: prompt_history.prompt_history,
+                prompt_browse: None,
+                presentation_turn_limit: 20,
+                history_away_from_latest: false,
+                history_scroll_request: 0,
                 turns: saved.turns.into_iter().map(|turn| AssistantTurn { mode: turn.mode.map(AssistantDockTab::from_mode).unwrap_or(tab), question: turn.question, result: turn.result }).collect(),
                 pending: None,
                 progress: Default::default(),
@@ -7240,6 +8359,9 @@ impl ProjectWorkspace {
                 excluded_context: saved.excluded_context.into_iter().collect(),
                 context_scope: if saved.selection_only { None } else { saved.context_scope },
                 selection_only: saved.selection_only,
+                reference_selected: 0,
+                reference_dismissed: false,
+                reference_menu: None,
                 explicit_notes: None,
                 research_import: saved.research_import.map(restore_research_import),
             };
@@ -8327,6 +9449,8 @@ impl ProjectWorkspace {
                 | ProjectMessage::SetAssistantSessionOnly(_)
                 | ProjectMessage::SetAssistantFunctionTools(_)
                 | ProjectMessage::SetAssistantStreaming(_)
+                | ProjectMessage::EditAssistantSystemPrompt(_)
+                | ProjectMessage::RestoreAssistantSystemPrompt
                 | ProjectMessage::SetAssistantBudget(_)
                 | ProjectMessage::SetAssistantWarning(_)
                 | ProjectMessage::SetAssistantResetDay(_)
@@ -8336,6 +9460,33 @@ impl ProjectWorkspace {
                 | ProjectMessage::DismissModal
         ) {
             self.cancel_chatgpt_sign_in();
+        }
+        if matches!(
+            &message,
+            ProjectMessage::SelectAssistantTab(_)
+                | ProjectMessage::NewAssistantConversation(_)
+                | ProjectMessage::SelectAssistantConversation { .. }
+        ) {
+            for thread in self.assistant_threads.values_mut() {
+                thread.reference_menu = None;
+            }
+        }
+        if matches!(
+            &message,
+            ProjectMessage::BeginAssistantConversationRenameById(_)
+                | ProjectMessage::BeginAssistantConversationDeleteById(_)
+                | ProjectMessage::BeginAssistantConversationRename(_)
+                | ProjectMessage::BeginAssistantConversationDelete(_)
+        ) {
+            for thread in self.assistant_threads.values_mut().chain(
+                self.assistant_archived_threads
+                    .values_mut()
+                    .map(|(_, thread)| thread),
+            ) {
+                thread.renaming = false;
+                thread.confirming_delete = false;
+                thread.conversation_menu = None;
+            }
         }
         match message {
             ProjectMessage::SelectAssistantTab(tab) => {
@@ -8353,7 +9504,27 @@ impl ProjectWorkspace {
                 if tab == AssistantDockTab::Notes {
                     return Vec::new();
                 }
-                self.assistant_thread_mut(tab);
+                self.assistant_tab = tab;
+                self.last_assistant_tab = tab;
+                let current = self.assistant_thread_mut(tab);
+                if current.auto_title
+                    && current.turns.is_empty()
+                    && current.draft.trim().is_empty()
+                    && current.pending.is_none()
+                    && current.interrupted_prompts.is_empty()
+                    && current.research_import.is_none()
+                    && current.edit_proposal.is_none()
+                {
+                    current.mode = tab;
+                    current.title = "New conversation".into();
+                    current.clear_draft();
+                    current.error = None;
+                    current.list_open = false;
+                    current.conversation_menu = None;
+                    current.renaming = false;
+                    current.confirming_delete = false;
+                    return Vec::new();
+                }
                 let titles = self
                     .assistant_threads
                     .get(&AssistantDockTab::Ask)
@@ -8417,6 +9588,7 @@ impl ProjectWorkspace {
                     .expect("conversation checked");
                 next.list_open = false;
                 next.explicit_notes = None;
+                next.reference_menu = None;
                 self.assistant_tab = next.mode;
                 self.last_assistant_tab = next.mode;
                 if let Some(previous) = self.assistant_threads.insert(AssistantDockTab::Ask, next) {
@@ -8425,9 +9597,74 @@ impl ProjectWorkspace {
                 }
                 Vec::new()
             }
+            ProjectMessage::SetAssistantConversationSearch(query) => {
+                self.assistant_thread_mut(self.assistant_tab)
+                    .conversation_search = query.chars().take(200).collect();
+                Vec::new()
+            }
+            ProjectMessage::OpenAssistantConversationRowMenu { id, point } => {
+                if self.assistant_conversation(&id).is_some() {
+                    let tab = self.assistant_tab();
+                    let thread = self.assistant_thread_mut(tab);
+                    thread.conversation_menu = Some(id);
+                    thread.conversation_menu_point = Some(point);
+                }
+                Vec::new()
+            }
+            ProjectMessage::ClearAssistantSelectionAttachment => {
+                let tab = self.assistant_tab();
+                self.assistant_thread_mut(tab).selection_attachment = None;
+                Vec::new()
+            }
+            ProjectMessage::DraftResearchNote { .. } => Vec::new(),
+            ProjectMessage::SetAssistantConversationRowMenu(id) => {
+                let valid = id.filter(|id| self.assistant_conversation(id).is_some());
+                let thread = self.assistant_thread_mut(self.assistant_tab);
+                thread.conversation_menu = if thread.conversation_menu == valid {
+                    None
+                } else {
+                    valid
+                };
+                Vec::new()
+            }
+            ProjectMessage::BeginAssistantConversationRenameById(id) => {
+                self.assistant_thread_mut(self.assistant_tab)
+                    .conversation_menu = None;
+                if let Some(thread) = self.assistant_thread_by_id_mut(self.assistant_tab, &id) {
+                    thread.rename_draft = thread.title.clone();
+                    thread.renaming = true;
+                    thread.confirming_delete = false;
+                }
+                Vec::new()
+            }
+            ProjectMessage::BeginAssistantConversationDeleteById(id) => {
+                self.assistant_thread_mut(self.assistant_tab)
+                    .conversation_menu = None;
+                if let Some(thread) = self.assistant_thread_by_id_mut(self.assistant_tab, &id)
+                    && !thread
+                        .research_import
+                        .as_ref()
+                        .is_some_and(|draft| draft.pending || draft.uncertain)
+                {
+                    thread.confirming_delete = true;
+                    thread.renaming = false;
+                }
+                Vec::new()
+            }
+            ProjectMessage::CancelAssistantConversationAction(id) => {
+                if let Some(thread) = self.assistant_thread_by_id_mut(self.assistant_tab, &id) {
+                    thread.renaming = false;
+                    thread.confirming_delete = false;
+                }
+                self.assistant_thread_mut(self.assistant_tab)
+                    .conversation_menu = None;
+                Vec::new()
+            }
             ProjectMessage::ToggleAssistantConversationList(tab) => {
                 let thread = self.assistant_thread_mut(tab);
                 thread.list_open = !thread.list_open;
+                thread.conversation_search.clear();
+                thread.conversation_menu = None;
                 thread.menu_open = false;
                 Vec::new()
             }
@@ -8493,18 +9730,36 @@ impl ProjectWorkspace {
                 tab: _,
                 conversation_id,
             } => {
-                let Some(current) = self.assistant_threads.get(&AssistantDockTab::Ask) else {
+                let Some(target) = self.assistant_conversation(&conversation_id) else {
                     return Vec::new();
                 };
-                if current.id != conversation_id
-                    || !current.confirming_delete
-                    || current
+                if !target.confirming_delete
+                    || target
                         .research_import
                         .as_ref()
                         .is_some_and(|draft| draft.pending || draft.uncertain)
                 {
                     return Vec::new();
                 }
+                let active = self
+                    .assistant_threads
+                    .get(&AssistantDockTab::Ask)
+                    .is_some_and(|thread| thread.id == conversation_id);
+                if !active {
+                    if let Some((_, mut removed)) =
+                        self.assistant_archived_threads.remove(&conversation_id)
+                        && let Some(pending) = removed.pending.take()
+                    {
+                        pending
+                            .cancelled
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    self.assistant_thread_mut(self.assistant_tab)
+                        .conversation_menu = None;
+                    return Vec::new();
+                }
+                let list_open = target.list_open;
+                let search = target.conversation_search.clone();
                 let mut removed = self
                     .assistant_threads
                     .remove(&AssistantDockTab::Ask)
@@ -8521,13 +9776,16 @@ impl ProjectWorkspace {
                     .map(|(id, _)| id.clone());
                 #[allow(clippy::unwrap_or_default)]
                 // A new conversation needs a fresh ID and title.
-                let next = replacement
+                let mut next = replacement
                     .and_then(|id| {
                         self.assistant_archived_threads
                             .remove(&id)
                             .map(|(_, thread)| thread)
                     })
                     .unwrap_or_else(AssistantThread::new);
+                next.list_open = list_open;
+                next.conversation_search = search;
+                next.conversation_menu = None;
                 self.assistant_tab = next.mode;
                 self.last_assistant_tab = next.mode;
                 self.assistant_threads.insert(AssistantDockTab::Ask, next);
@@ -8553,7 +9811,13 @@ impl ProjectWorkspace {
                     .get(index)
                     .copied()
                     .unwrap_or(thread.mode);
+                let mode = if mode == AssistantDockTab::Check {
+                    AssistantDockTab::Ask
+                } else {
+                    mode
+                };
                 thread.mode = mode;
+                thread.prompt_browse = None;
                 thread.explicit_notes = None;
                 thread.draft_editor = text_editor::Content::with_text(&prompt);
                 thread.draft = prompt;
@@ -8588,9 +9852,12 @@ impl ProjectWorkspace {
                 if let Some(thread) = self.assistant_thread_by_id_mut(tab, &conversation_id)
                     && thread.draft != value
                 {
+                    thread.prompt_browse = None;
                     thread.explicit_notes = None;
                     thread.draft_editor = text_editor::Content::with_text(&value);
                     thread.draft = value;
+                    thread.reference_dismissed = false;
+                    thread.reference_selected = 0;
                     thread.draft_undo.clear();
                     thread.draft_redo.clear();
                 }
@@ -8603,9 +9870,14 @@ impl ProjectWorkspace {
             } => {
                 if let Some(thread) = self.assistant_thread_by_id_mut(tab, &conversation_id) {
                     let edited = action.is_edit();
+                    if edited {
+                        thread.prompt_browse = None;
+                    }
                     let cursor = thread.draft_editor.cursor();
                     thread.draft_editor.perform(action);
                     if edited {
+                        thread.reference_dismissed = false;
+                        thread.reference_selected = 0;
                         let value = thread.draft_editor.text();
                         if thread.draft != value {
                             remember_assistant_draft(&mut thread.draft_undo, &thread.draft, cursor);
@@ -8620,12 +9892,120 @@ impl ProjectWorkspace {
                 }
                 Vec::new()
             }
+            ProjectMessage::BrowseAssistantPrompt {
+                tab,
+                conversation_id,
+                direction,
+            } => {
+                if let Some(thread) = self.assistant_thread_by_id_mut(tab, &conversation_id) {
+                    thread.browse_prompt(direction);
+                }
+                Vec::new()
+            }
+            ProjectMessage::OpenAssistantReferenceMenu { node, point } => {
+                let thread = self.assistant_thread_mut(self.assistant_tab);
+                if thread.pinned_context.contains(&node) || thread.excluded_context.contains(&node)
+                {
+                    thread.reference_menu = Some((node, point));
+                }
+                Vec::new()
+            }
+            ProjectMessage::CloseAssistantReferenceMenu => {
+                self.assistant_thread_mut(self.assistant_tab).reference_menu = None;
+                Vec::new()
+            }
+            ProjectMessage::BeginAssistantReference => {
+                let thread = self.assistant_thread_mut(self.assistant_tab);
+                thread.prompt_browse = None;
+                let cursor = thread.draft_editor.cursor();
+                let previous = thread
+                    .draft
+                    .split('\n')
+                    .nth(cursor.position.line)
+                    .and_then(|line| line.get(..cursor.position.column))
+                    .and_then(|prefix| prefix.chars().next_back());
+                let token = if previous.is_some_and(|ch| !ch.is_whitespace()) {
+                    " @"
+                } else {
+                    "@"
+                };
+                remember_assistant_draft(&mut thread.draft_undo, &thread.draft, cursor);
+                thread.draft_redo.clear();
+                thread
+                    .draft_editor
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        std::sync::Arc::new(token.to_owned()),
+                    )));
+                thread.draft = thread.draft_editor.text();
+                thread.reference_dismissed = false;
+                thread.reference_selected = 0;
+                Vec::new()
+            }
+            ProjectMessage::ApplyResearchEdit { .. } => Vec::new(),
+            ProjectMessage::DiscardResearchEdit {
+                conversation_id,
+                turn,
+            } => {
+                if let Some(turn) = self
+                    .assistant_thread_by_id_mut(AssistantDockTab::Research, &conversation_id)
+                    .and_then(|thread| thread.turns.get_mut(turn))
+                {
+                    turn.result.edit_proposal_target = None;
+                }
+                Vec::new()
+            }
+            ProjectMessage::MoveAssistantReference(delta) => {
+                let count = self.assistant_reference_choices().len();
+                let thread = self.assistant_thread_mut(self.assistant_tab);
+                if count > 0 {
+                    thread.reference_selected = (thread.reference_selected as i32 + delta)
+                        .rem_euclid(count as i32)
+                        as usize;
+                }
+                Vec::new()
+            }
+            ProjectMessage::DismissAssistantReference => {
+                self.assistant_thread_mut(self.assistant_tab)
+                    .reference_dismissed = true;
+                Vec::new()
+            }
+            ProjectMessage::AttachAssistantReference(node) => {
+                if self.explorer.title(&node).is_none() {
+                    return Vec::new();
+                }
+                let range = self.assistant_reference_query().map(|(range, _)| range);
+                let thread = self.assistant_thread_mut(self.assistant_tab);
+                thread.excluded_context.remove(&node);
+                thread.pinned_context.insert(node);
+                thread.explicit_notes = None;
+                if let Some(range) = range {
+                    thread.prompt_browse = None;
+                    remember_assistant_draft(
+                        &mut thread.draft_undo,
+                        &thread.draft,
+                        thread.draft_editor.cursor(),
+                    );
+                    thread.draft_redo.clear();
+                    thread.draft.replace_range(range.clone(), "");
+                    thread.draft_editor = text_editor::Content::with_text(&thread.draft);
+                    let prefix = &thread.draft[..range.start];
+                    let line = prefix.bytes().filter(|b| *b == b'\n').count();
+                    let column = prefix.rsplit('\n').next().unwrap_or("").len();
+                    thread.draft_editor.move_to(text_editor::Cursor {
+                        position: text_editor::Position { line, column },
+                        selection: None,
+                    });
+                }
+                thread.reference_dismissed = true;
+                Vec::new()
+            }
             ProjectMessage::UndoAssistantDraft {
                 tab,
                 conversation_id,
                 redo,
             } => {
                 if let Some(thread) = self.assistant_thread_by_id_mut(tab, &conversation_id) {
+                    thread.prompt_browse = None;
                     let available = if redo {
                         !thread.draft_redo.is_empty()
                     } else {
@@ -8671,6 +10051,56 @@ impl ProjectWorkspace {
                     thread.expanded_context.insert(turn);
                 }
                 Vec::new()
+            }
+            ProjectMessage::ShowEarlierAssistantTurns { conversation_id } => {
+                if let Some(thread) =
+                    self.assistant_thread_by_id_mut(AssistantDockTab::Ask, &conversation_id)
+                {
+                    thread.presentation_turn_limit = thread
+                        .presentation_turn_limit
+                        .max(20)
+                        .saturating_add(20)
+                        .min(thread.turns.len().max(20));
+                }
+                Vec::new()
+            }
+            ProjectMessage::SetAssistantHistoryAway {
+                conversation_id,
+                scroll_request,
+                away,
+            } => {
+                if let Some(thread) =
+                    self.assistant_thread_by_id_mut(AssistantDockTab::Ask, &conversation_id)
+                    && thread.history_scroll_request == scroll_request
+                {
+                    thread.history_away_from_latest = away;
+                }
+                Vec::new()
+            }
+            ProjectMessage::JumpToLatestAssistant { conversation_id } => {
+                if let Some(thread) =
+                    self.assistant_thread_by_id_mut(AssistantDockTab::Ask, &conversation_id)
+                {
+                    thread.follow_latest();
+                }
+                Vec::new()
+            }
+            ProjectMessage::ScrollEarlierAssistantTurns {
+                conversation_id,
+                rendered_limit,
+                scroll_request,
+            } => {
+                if self
+                    .assistant_conversation(&conversation_id)
+                    .is_some_and(|thread| {
+                        thread.presentation_turn_limit.max(20) == rendered_limit
+                            && thread.history_scroll_request == scroll_request
+                    })
+                {
+                    self.update(ProjectMessage::ShowEarlierAssistantTurns { conversation_id })
+                } else {
+                    Vec::new()
+                }
             }
             ProjectMessage::ToggleCheckFinding {
                 conversation_id,
@@ -8748,6 +10178,7 @@ impl ProjectWorkspace {
                     }
                     thread.context_scope = node;
                     thread.selection_only = false;
+                    thread.reference_menu = None;
                 }
                 Vec::new()
             }
@@ -8819,7 +10250,7 @@ impl ProjectWorkspace {
                 node,
                 rule,
             } => {
-                if !matches!(tab, AssistantDockTab::Ask | AssistantDockTab::Check) {
+                if tab == AssistantDockTab::Notes {
                     return Vec::new();
                 }
                 let available = self.explorer.title(&node).is_some();
@@ -8839,6 +10270,7 @@ impl ProjectWorkspace {
                     opposite.remove(&node);
                     selected.insert(node);
                 }
+                thread.reference_menu = None;
                 Vec::new()
             }
             ProjectMessage::BeginClearAssistant => {
@@ -8856,6 +10288,10 @@ impl ProjectWorkspace {
                 let thread = self.assistant_thread_mut(tab);
                 if thread.confirming_clear && thread.pending.is_none() {
                     thread.turns.clear();
+                    thread.follow_latest();
+                    thread.presentation_turn_limit = 20;
+                    thread.prompt_history.clear();
+                    thread.prompt_browse = None;
                     thread.expanded_context.clear();
                     thread.expanded_findings.clear();
                     thread.interrupted_prompts.clear();
@@ -8877,13 +10313,16 @@ impl ProjectWorkspace {
                 {
                     return Vec::new();
                 }
+                if self.research_import().is_some() {
+                    return Vec::new();
+                }
                 let Some(turn) = self
                     .assistant_thread(AssistantDockTab::Research)
                     .and_then(|thread| thread.turns.get(index))
                 else {
                     return Vec::new();
                 };
-                if turn.result.response.web_citations.is_empty() {
+                if turn.result.response.text.trim().is_empty() {
                     return Vec::new();
                 }
                 let question = turn.question.clone();
@@ -8892,16 +10331,22 @@ impl ProjectWorkspace {
                 let retrieved_at = turn
                     .result
                     .web_retrieved_at_unix_seconds
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs()
+                    });
                 let Some(destination) = self.research_destinations().into_iter().next() else {
                     return Vec::new();
                 };
                 self.assistant_thread_mut(AssistantDockTab::Research)
                     .research_import = Some(ResearchImportDraft {
                     nonce: research_import_nonce(),
-                    title: question.chars().take(80).collect(),
+                    title: assistant_topic_title(&question, &answer, None),
                     parent_id: destination.id.clone(),
                     question,
+                    answer_editor: text_editor::Content::with_text(&answer),
                     answer,
                     sources,
                     form: ResearchImportForm::Summary,
@@ -8916,6 +10361,9 @@ impl ProjectWorkspace {
                 Vec::new()
             }
             ProjectMessage::BeginManualResearchImport => {
+                if self.research_import().is_some() {
+                    return Vec::new();
+                }
                 let Some(destination) = self.research_destinations().into_iter().next() else {
                     return Vec::new();
                 };
@@ -8930,6 +10378,7 @@ impl ProjectWorkspace {
                     parent_id: destination.id,
                     question: "Manually added source".into(),
                     answer: String::new(),
+                    answer_editor: text_editor::Content::new(),
                     sources: Vec::new(),
                     form: ResearchImportForm::SourceLink,
                     retrieved_at,
@@ -8952,6 +10401,24 @@ impl ProjectWorkspace {
                         draft.manual_url.as_deref() != Some(value.as_str()),
                     );
                     draft.manual_url = Some(value);
+                }
+                Vec::new()
+            }
+            ProjectMessage::EditResearchImportBody(action) => {
+                if let Some(draft) = self.research_import_mut()
+                    && !draft.pending
+                    && !draft.uncertain
+                {
+                    let edited = action.is_edit();
+                    draft.start_new_identity_if_edited(edited);
+                    draft.answer_editor.perform(action);
+                    draft.answer = draft.answer_editor.text();
+                    if edited {
+                        for source in &mut draft.sources {
+                            source.start_index = None;
+                            source.end_index = None;
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -9037,7 +10504,7 @@ impl ProjectWorkspace {
                         end_index: None,
                     });
                 }
-                if sources.is_empty() {
+                if sources.is_empty() && draft.form != ResearchImportForm::Summary {
                     return Vec::new();
                 }
                 if draft.form == ResearchImportForm::Original {
@@ -9067,18 +10534,18 @@ impl ProjectWorkspace {
                     self.assistant_settings.edit_generation.saturating_add(1);
                 if self.assistant_settings.profile.provider != provider {
                     self.assistant_settings.key = AssistantSecretDraft::default();
-                    let default_openai =
-                        parchmint_preferences::AssistantPreferences::default().model;
-                    if provider == parchmint_preferences::AssistantProvider::Anthropic
-                        && self.assistant_settings.profile.model == default_openai
-                    {
-                        self.assistant_settings.profile.model =
-                            parchmint_preferences::DEFAULT_ANTHROPIC_MODEL.to_owned();
-                    } else if provider == parchmint_preferences::AssistantProvider::OpenAi
-                        && self.assistant_settings.profile.model
-                            == parchmint_preferences::DEFAULT_ANTHROPIC_MODEL
-                    {
-                        self.assistant_settings.profile.model = default_openai;
+                    match provider {
+                        parchmint_preferences::AssistantProvider::OpenAi => {
+                            self.assistant_settings.profile.model =
+                                parchmint_preferences::AssistantPreferences::default().model;
+                        }
+                        parchmint_preferences::AssistantProvider::Anthropic => {
+                            self.assistant_settings.profile.model =
+                                parchmint_preferences::DEFAULT_ANTHROPIC_MODEL.to_owned();
+                        }
+                        // Compatible servers define their own model IDs. Keep
+                        // the selection until their catalog supplies a choice.
+                        parchmint_preferences::AssistantProvider::OpenAiCompatible => {}
                     }
                 }
                 if provider != parchmint_preferences::AssistantProvider::OpenAiCompatible
@@ -9095,13 +10562,30 @@ impl ProjectWorkspace {
                 Vec::new()
             }
             ProjectMessage::SetAssistantModel(model) => {
+                let catalog_matches = self.assistant_settings.models_profile.as_ref()
+                    == Some(&self.assistant_settings.profile);
                 self.assistant_settings.edit_generation =
                     self.assistant_settings.edit_generation.saturating_add(1);
                 self.assistant_settings.profile.model = model;
+                if catalog_matches {
+                    self.assistant_settings.models_profile =
+                        Some(self.assistant_settings.profile.clone());
+                    if let Some(index) = self
+                        .assistant_settings
+                        .models
+                        .iter()
+                        .position(|model| model == &self.assistant_settings.profile.model)
+                    {
+                        let selected = self.assistant_settings.models.remove(index);
+                        self.assistant_settings.models.insert(0, selected);
+                    }
+                }
                 self.assistant_settings.dirty = true;
                 Vec::new()
             }
             ProjectMessage::SetAssistantModelPickerOpen(_)
+            | ProjectMessage::SetAssistantSettingsModelPickerOpen(_)
+            | ProjectMessage::RefreshAssistantModels { .. }
             | ProjectMessage::ChooseAssistantModel(_) => Vec::new(),
             ProjectMessage::FilterAssistantModels(filter) => {
                 self.assistant_settings.model_filter = filter.chars().take(256).collect();
@@ -9155,6 +10639,44 @@ impl ProjectWorkspace {
             }
             ProjectMessage::ToggleAssistantBudget => {
                 self.assistant_settings.show_budget = !self.assistant_settings.show_budget;
+                Vec::new()
+            }
+            ProjectMessage::ToggleAssistantSystemPrompt => {
+                let settings = &mut self.assistant_settings;
+                settings.show_system_prompt = !settings.show_system_prompt;
+                if settings.show_system_prompt {
+                    settings.sync_system_prompt_editor();
+                } else {
+                    settings.system_prompt_editor = None;
+                }
+                Vec::new()
+            }
+            ProjectMessage::SelectAssistantSystemPrompt(mode) => {
+                if mode != parchmint_assistant_api::AssistantMode::Check {
+                    self.assistant_settings.system_prompt_mode = mode;
+                    self.assistant_settings.sync_system_prompt_editor();
+                }
+                Vec::new()
+            }
+            ProjectMessage::EditAssistantSystemPrompt(action) => {
+                let settings = &mut self.assistant_settings;
+                settings.sync_system_prompt_editor();
+                if let Some(editor) = settings.system_prompt_editor.as_mut() {
+                    let edited = action.is_edit();
+                    editor.content.perform(action);
+                    if edited {
+                        let value = editor.content.text();
+                        editor.source = Some(value.clone());
+                        settings.set_system_prompt(Some(value));
+                    }
+                }
+                Vec::new()
+            }
+            ProjectMessage::RestoreAssistantSystemPrompt => {
+                let settings = &mut self.assistant_settings;
+                settings.set_system_prompt(None);
+                settings.system_prompt_editor = None;
+                settings.sync_system_prompt_editor();
                 Vec::new()
             }
             ProjectMessage::SetAssistantBudget(value) => {
@@ -10579,20 +12101,24 @@ impl ProjectWorkspace {
                 }
                 Vec::new()
             }
-            ProjectMessage::SelectHistoryCheckpoint(checkpoint_id) => {
-                if !self
-                    .history
-                    .visible_checkpoints()
-                    .any(|checkpoint| checkpoint.checkpoint_id == checkpoint_id)
+            ProjectMessage::SelectHistoryCheckpoint(ref checkpoint_id)
+            | ProjectMessage::SelectHistoryOriginal(ref checkpoint_id) => {
+                let original = matches!(message, ProjectMessage::SelectHistoryOriginal(_));
+                if !original
+                    && !self
+                        .history
+                        .visible_checkpoints()
+                        .any(|checkpoint| &checkpoint.checkpoint_id == checkpoint_id)
                 {
                     return Vec::new();
                 }
+                self.history.selected_original = original;
                 self.history.selected_checkpoint_id = Some(checkpoint_id.clone());
                 self.history.preview = None;
                 self.history.current_document = None;
                 self.history.comparison = None;
                 self.history.error = None;
-                vec![ProjectEffect::PreviewHistory(checkpoint_id)]
+                vec![ProjectEffect::PreviewHistory(checkpoint_id.clone())]
             }
             ProjectMessage::SetNamedSnapshotDraft(value) => {
                 if self.history.creating_named_snapshot {
@@ -11492,17 +13018,18 @@ impl ProjectWorkspace {
                 self.history.checkpoints = checkpoints;
                 self.history.invalidate_timeline_layout();
                 self.history.loading_more = false;
-                if self
-                    .history
-                    .selected_checkpoint_id
-                    .as_ref()
-                    .is_some_and(|selected| {
-                        !self
-                            .history
-                            .checkpoints
-                            .iter()
-                            .any(|checkpoint| &checkpoint.checkpoint_id == selected)
-                    })
+                if !self.history.selected_original
+                    && self
+                        .history
+                        .selected_checkpoint_id
+                        .as_ref()
+                        .is_some_and(|selected| {
+                            !self
+                                .history
+                                .checkpoints
+                                .iter()
+                                .any(|checkpoint| &checkpoint.checkpoint_id == selected)
+                        })
                 {
                     self.history.selected_checkpoint_id = None;
                     self.history.preview = None;
@@ -11833,6 +13360,485 @@ fn metadata_values_from_project(project: &Project) -> BTreeMap<(String, String),
 #[cfg(test)]
 mod tests {
     #[test]
+    fn conversation_actions_have_one_rename_target() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let first = workspace.assistant_thread_mut(Tab::Ask);
+        first.auto_title = false;
+        first.title = "First".into();
+        let first_id = first.id.clone();
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        let second_id = workspace.assistant_thread_mut(Tab::Ask).id.clone();
+        workspace.update(Msg::BeginAssistantConversationRenameById(first_id.clone()));
+        workspace.update(Msg::BeginAssistantConversationRenameById(second_id.clone()));
+        assert!(
+            !workspace
+                .assistant_conversation(&first_id)
+                .unwrap()
+                .renaming
+        );
+        assert!(
+            workspace
+                .assistant_conversation(&second_id)
+                .unwrap()
+                .renaming
+        );
+        workspace.update(Msg::BeginAssistantConversationDeleteById(first_id.clone()));
+        assert!(
+            !workspace
+                .assistant_conversation(&second_id)
+                .unwrap()
+                .renaming
+        );
+        assert!(
+            workspace
+                .assistant_conversation(&first_id)
+                .unwrap()
+                .confirming_delete
+        );
+    }
+    #[test]
+    fn new_chat_reuses_untitled_empty_conversation_but_keeps_work_and_manual_names() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let id = workspace.assistant_thread_mut(Tab::Ask).id.clone();
+        workspace.assistant_thread_mut(Tab::Ask).draft = "   ".into();
+        workspace.update(Msg::NewAssistantConversation(Tab::Research));
+        assert_eq!(workspace.assistant_thread_mut(Tab::Ask).id, id);
+        assert_eq!(workspace.assistant_conversation_choices(Tab::Ask).len(), 1);
+        workspace.assistant_thread_mut(Tab::Ask).title = "My notes".into();
+        workspace.assistant_thread_mut(Tab::Ask).auto_title = false;
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        assert_ne!(workspace.assistant_thread_mut(Tab::Ask).id, id);
+        let second = workspace.assistant_thread_mut(Tab::Ask).id.clone();
+        workspace.assistant_thread_mut(Tab::Ask).draft = "Unsent draft".into();
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        assert_ne!(workspace.assistant_thread_mut(Tab::Ask).id, second);
+        assert_eq!(
+            workspace.assistant_conversation(&second).unwrap().draft,
+            "Unsent draft"
+        );
+        let third = workspace.assistant_thread_mut(Tab::Ask).id.clone();
+        workspace
+            .assistant_thread_mut(Tab::Ask)
+            .remember_interrupted("Stopped request".into(), Tab::Ask);
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        assert_ne!(workspace.assistant_thread_mut(Tab::Ask).id, third);
+    }
+
+    #[test]
+    fn restored_automatic_titles_use_first_reply_and_preserve_manual_names() {
+        use super::{AssistantDockTab as Tab, AssistantTurn, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let manual = workspace.assistant_thread_mut(Tab::Ask);
+        manual.title = "Harbor tides".into();
+        manual.auto_title = false;
+        let manual_id = manual.id.clone();
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        let automatic = workspace.assistant_thread_mut(Tab::Ask);
+        automatic.title = "Please can you explain the tides and their impact on this harbor".into();
+        automatic.auto_title = true;
+        let automatic_id = automatic.id.clone();
+        let result = parchmint_ui_api::AssistantWorkflowResult {
+            response: parchmint_assistant_api::AssistantResponse {
+                text: "# Harbor tides\nUseful details".into(),
+                project_citations: Vec::new(),
+                unverified_project_citations: Vec::new(),
+                web_citations: Vec::new(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+            check_report: None,
+            check_report_invalid: false,
+            context: Vec::new(),
+            context_truncated: false,
+            context_warnings: Vec::new(),
+            estimated_cost_micros: None,
+            estimated_period_total_micros: None,
+            usage_warning: None,
+            web_retrieved_at_unix_seconds: None,
+            provider_binding: "fixture".into(),
+            history_document_ids: None,
+            notes_derived: false,
+            edit_proposal_target: None,
+        };
+        automatic.turns.push(AssistantTurn {
+            mode: Tab::Ask,
+            question: "Please can you explain the tides and their impact on this harbor".into(),
+            result,
+        });
+        let saved = workspace.assistant_conversation_snapshot();
+        let mut reopened = super::ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        reopened.restore_assistant_conversations(saved).unwrap();
+        assert_eq!(
+            reopened.assistant_conversation(&manual_id).unwrap().title,
+            "Harbor tides"
+        );
+        assert!(
+            !reopened
+                .assistant_conversation(&manual_id)
+                .unwrap()
+                .auto_title
+        );
+        assert_eq!(
+            reopened
+                .assistant_conversation(&automatic_id)
+                .unwrap()
+                .title,
+            "Harbor tides (2)"
+        );
+        // Reopening the refined history is stable and does not add another suffix.
+        let saved_again = reopened.assistant_conversation_snapshot();
+        reopened
+            .restore_assistant_conversations(saved_again)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .assistant_conversation(&automatic_id)
+                .unwrap()
+                .title,
+            "Harbor tides (2)"
+        );
+    }
+
+    #[test]
+    fn conversations_escape_cancels_row_actions_before_returning_to_the_chat() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let first = workspace.assistant_thread_mut(Tab::Ask).id.clone();
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        workspace.update(Msg::ToggleAssistantConversationList(Tab::Ask));
+        workspace.update(Msg::SetAssistantConversationSearch("draft".into()));
+        workspace.update(Msg::SetAssistantConversationRowMenu(Some(first.clone())));
+        workspace.update(Msg::BeginAssistantConversationRenameById(first.clone()));
+        assert_eq!(workspace.dismiss_assistant_conversations(), Some(true));
+        assert!(!workspace.assistant_conversation(&first).unwrap().renaming);
+        assert_eq!(
+            workspace
+                .assistant_thread(Tab::Ask)
+                .unwrap()
+                .conversation_search,
+            "draft"
+        );
+        workspace.update(Msg::BeginAssistantConversationDeleteById(first.clone()));
+        assert_eq!(workspace.dismiss_assistant_conversations(), Some(true));
+        assert!(
+            !workspace
+                .assistant_conversation(&first)
+                .unwrap()
+                .confirming_delete
+        );
+        assert_eq!(workspace.dismiss_assistant_conversations(), Some(false));
+        assert_eq!(workspace.dismiss_assistant_conversations(), None);
+        assert!(workspace.assistant_conversation(&first).is_some());
+    }
+
+    #[test]
+    fn conversation_search_and_row_actions_preserve_active_and_running_chats() {
+        use super::{AssistantDockTab as Tab, AssistantPending, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let first = workspace.assistant_thread_mut(Tab::Ask);
+        first.title = "Harbor notes".into();
+        first.draft = "Tide records".into();
+        let first_id = first.id.clone();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        first.pending = Some(AssistantPending {
+            mode: Tab::Ask,
+            id: 1,
+            prompt: "Harbor question".into(),
+            cancelled: cancelled.clone(),
+            note_origin: None,
+            edit_origin: None,
+        });
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        let second = workspace.assistant_thread_mut(Tab::Ask);
+        second.title = "Timeline".into();
+        second.draft = "Keep my draft".into();
+        let second_id = second.id.clone();
+        workspace.update(Msg::ToggleAssistantConversationList(Tab::Ask));
+        workspace.update(Msg::SetAssistantConversationSearch("TIDE".into()));
+        assert_eq!(
+            workspace.assistant_conversation_search_results()[0].id,
+            first_id
+        );
+        workspace.update(Msg::BeginAssistantConversationRenameById(first_id.clone()));
+        workspace.update(Msg::SetAssistantConversationName {
+            tab: Tab::Ask,
+            conversation_id: first_id.clone(),
+            name: "Port research".into(),
+        });
+        workspace.update(Msg::CommitAssistantConversationRename {
+            tab: Tab::Ask,
+            conversation_id: first_id.clone(),
+        });
+        assert_eq!(workspace.assistant_thread(Tab::Ask).unwrap().id, second_id);
+        assert_eq!(
+            workspace.assistant_thread(Tab::Ask).unwrap().draft,
+            "Keep my draft"
+        );
+        assert!(
+            workspace
+                .assistant_conversation(&first_id)
+                .unwrap()
+                .pending
+                .is_some()
+        );
+        assert!(
+            !workspace
+                .assistant_conversation(&first_id)
+                .unwrap()
+                .auto_title
+        );
+        workspace.update(Msg::SetAssistantConversationSearch("port".into()));
+        assert_eq!(
+            workspace.assistant_conversation_search_results()[0].label,
+            "Port research"
+        );
+        workspace.update(Msg::SetAssistantConversationSearch(String::new()));
+        assert_eq!(
+            workspace.assistant_conversation_search_results()[0].id,
+            second_id
+        );
+        workspace.update(Msg::SelectAssistantConversation {
+            tab: Tab::Ask,
+            id: first_id.clone(),
+        });
+        assert!(!workspace.assistant_thread(Tab::Ask).unwrap().list_open);
+        assert!(
+            workspace
+                .assistant_thread(Tab::Ask)
+                .unwrap()
+                .pending
+                .is_some()
+        );
+        workspace.update(Msg::SelectAssistantConversation {
+            tab: Tab::Ask,
+            id: second_id.clone(),
+        });
+        workspace.update(Msg::BeginAssistantConversationDeleteById(first_id.clone()));
+        workspace.update(Msg::ConfirmAssistantConversationDelete {
+            tab: Tab::Ask,
+            conversation_id: first_id.clone(),
+        });
+        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(workspace.assistant_conversation(&first_id).is_none());
+        assert_eq!(workspace.assistant_thread(Tab::Ask).unwrap().id, second_id);
+        assert_eq!(
+            workspace.assistant_thread(Tab::Ask).unwrap().draft,
+            "Keep my draft"
+        );
+    }
+
+    #[test]
+    fn automatic_chat_titles_are_concise_contextual_and_respect_manual_names() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg, assistant_topic_title};
+        assert_eq!(
+            assistant_topic_title(
+                "Please can you summarize tide patterns around the old harbor before the storm arrives",
+                "",
+                None
+            ),
+            "Tide patterns around the old harbor before"
+        );
+        assert_eq!(
+            assistant_topic_title("Explain this document", "", Some("Keeper's journal")),
+            "Keeper's journal"
+        );
+        assert_eq!(
+            assistant_topic_title("Explain British dialects", "", Some("Journal")),
+            "British dialects"
+        );
+        assert_eq!(
+            assistant_topic_title("Writing style", "", Some("Journal")),
+            "Writing style"
+        );
+        assert_eq!(
+            assistant_topic_title("Help me with this", "# Harbor geography\nDetails", None),
+            "Harbor geography"
+        );
+        let mut workspace = super::ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let id = workspace.assistant_thread_mut(Tab::Ask).id.clone();
+        workspace.update_assistant_auto_title(&id, "Please explain tides", "", None);
+        assert_eq!(
+            workspace.assistant_conversation(&id).unwrap().title,
+            "Tides"
+        );
+        workspace.update_assistant_auto_title(
+            &id,
+            "Please explain tides",
+            "# Harbor tides\nAn answer",
+            None,
+        );
+        assert_eq!(
+            workspace.assistant_conversation(&id).unwrap().title,
+            "Harbor tides"
+        );
+        workspace.update(Msg::BeginAssistantConversationRenameById(id.clone()));
+        workspace.update(Msg::SetAssistantConversationName {
+            tab: Tab::Ask,
+            conversation_id: id.clone(),
+            name: "My working title".into(),
+        });
+        workspace.update(Msg::CommitAssistantConversationRename {
+            tab: Tab::Ask,
+            conversation_id: id.clone(),
+        });
+        workspace.update_assistant_auto_title(
+            &id,
+            "Please explain tides",
+            "# A later answer heading",
+            None,
+        );
+        assert_eq!(
+            workspace.assistant_conversation(&id).unwrap().title,
+            "My working title"
+        );
+        let saved = workspace.assistant_conversation_snapshot();
+        assert!(
+            !saved
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .unwrap()
+                .auto_title
+        );
+        workspace.update(Msg::NewAssistantConversation(Tab::Ask));
+        let next = workspace.assistant_thread_mut(Tab::Ask).id.clone();
+        workspace.update_assistant_auto_title(&next, "My working title", "", None);
+        assert_eq!(
+            workspace.assistant_conversation(&next).unwrap().title,
+            "My working title (2)"
+        );
+    }
+
+    #[test]
+    fn prompt_recall_preserves_multiline_navigation_and_restores_scratch() {
+        use iced::widget::text_editor::{Content, Cursor, Position};
+        let mut thread = super::AssistantThread::new();
+        thread.record_prompt("First prompt");
+        thread.record_prompt("Second\nprompt é");
+        thread.draft = "Unsent\ndraft".into();
+        thread.draft_editor = Content::with_text(&thread.draft);
+        thread.draft_editor.move_to(Cursor {
+            position: Position { line: 1, column: 2 },
+            selection: None,
+        });
+        assert!(!thread.can_browse_prompt(-1));
+        assert!(!thread.can_browse_prompt(1));
+        thread.draft_editor.move_to(Cursor {
+            position: Position { line: 0, column: 0 },
+            selection: None,
+        });
+        let scratch_cursor = thread.draft_editor.cursor();
+        thread.browse_prompt(-1);
+        assert_eq!(thread.draft, "Second\nprompt é");
+        assert!(thread.can_browse_prompt(-1));
+        assert!(
+            !thread.can_browse_prompt(1),
+            "Down at the start of a multiline prompt navigates text"
+        );
+        thread.browse_prompt(-1);
+        assert_eq!(thread.draft, "First prompt");
+        thread.browse_prompt(-1);
+        assert_eq!(thread.draft, "First prompt");
+        thread.draft_editor.move_to(Cursor {
+            position: Position {
+                line: 0,
+                column: thread.draft.len(),
+            },
+            selection: None,
+        });
+        thread.browse_prompt(1);
+        assert_eq!(thread.draft, "Second\nprompt é");
+        thread.browse_prompt(1);
+        assert_eq!(thread.draft, "Unsent\ndraft");
+        assert_eq!(thread.draft_editor.cursor(), scratch_cursor);
+        assert!(!thread.can_browse_prompt(1));
+        thread.draft_editor.move_to(Cursor {
+            position: Position { line: 0, column: 0 },
+            selection: Some(Position { line: 0, column: 3 }),
+        });
+        assert!(
+            !thread.can_browse_prompt(-1),
+            "selection arrows never recall prompts"
+        );
+    }
+
+    #[test]
+    fn prompt_recall_is_bounded_durable_per_chat_and_edits_detach() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        use iced::widget::text_editor::{Action, Edit};
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        let thread = workspace.assistant_thread_mut(Tab::Ask);
+        let first_id = thread.id.clone();
+        thread.record_prompt("   ");
+        for index in 0..70 {
+            thread.record_prompt(&format!("Prompt {index}"));
+        }
+        thread.record_prompt("Prompt 69");
+        assert_eq!(thread.prompt_history.len(), 64);
+        assert_eq!(thread.prompt_history[0], "Prompt 6");
+        thread.remember_interrupted("Prompt 69".into(), Tab::Ask);
+        thread.browse_prompt(-1);
+        workspace.update(Msg::EditAssistantDraft {
+            tab: Tab::Ask,
+            conversation_id: first_id.clone(),
+            action: Action::Edit(Edit::Insert('!')),
+        });
+        assert_eq!(
+            workspace.assistant_thread(Tab::Ask).unwrap().draft,
+            "!Prompt 69"
+        );
+        assert!(
+            workspace
+                .assistant_thread(Tab::Ask)
+                .unwrap()
+                .prompt_browse
+                .is_none()
+        );
+        workspace.update(Msg::NewAssistantConversation(Tab::Research));
+        let second_id = workspace
+            .assistant_thread(Tab::Research)
+            .unwrap()
+            .id
+            .clone();
+        assert_ne!(second_id, first_id);
+        let second = workspace.assistant_thread_mut(Tab::Research);
+        assert!(!second.can_browse_prompt(-1));
+        second.record_prompt("Research this harbor");
+        let saved = workspace.assistant_conversation_snapshot();
+        let mut reopened = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        reopened.restore_assistant_conversations(saved).unwrap();
+        let second = reopened.assistant_thread_mut(Tab::Research);
+        second.browse_prompt(-1);
+        assert_eq!(second.draft, "Research this harbor");
+        reopened.update(Msg::SelectAssistantConversation {
+            tab: Tab::Ask,
+            id: first_id,
+        });
+        let first = reopened.assistant_thread_mut(Tab::Ask);
+        assert_eq!(first.draft, "!Prompt 69");
+        first.browse_prompt(-1);
+        assert_eq!(
+            first.draft, "Prompt 69",
+            "cancelled accepted requests remain recallable after reopening"
+        );
+        assert!(
+            !first
+                .prompt_history
+                .iter()
+                .any(|prompt| prompt == "Research this harbor")
+        );
+    }
+
+    #[test]
     fn assistant_draft_undo_history_is_bounded() {
         let mut history = Vec::new();
         let content: iced::widget::text_editor::Content = iced::widget::text_editor::Content::new();
@@ -11901,6 +13907,7 @@ mod tests {
                     active: false,
                     research_import: None,
                     draft: "legacy draft".into(),
+                    prompt_history: Vec::new(),
                     turns: Vec::new(),
                     note_proposal: None,
                     interrupted_prompts: Vec::new(),
@@ -11999,7 +14006,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_request_restores_its_mode_without_resending() {
+    fn interrupted_legacy_check_restores_as_ask_without_resending() {
         use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
         let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
         workspace.update(Msg::SelectAssistantTab(Tab::Research));
@@ -12013,8 +14020,9 @@ mod tests {
             conversation_id: id,
             index: 0,
         });
-        assert_eq!(reopened.assistant_tab(), Tab::Check);
-        let thread = reopened.assistant_thread(Tab::Check).unwrap();
+        assert_eq!(reopened.assistant_tab(), Tab::Ask);
+        let thread = reopened.assistant_thread(Tab::Ask).unwrap();
+        assert_eq!(thread.interrupted_modes, vec![Tab::Check]);
         assert_eq!(thread.draft, "Check the scene");
         assert!(thread.pending.is_none());
         assert!(thread.explicit_notes.is_none());
@@ -12215,6 +14223,40 @@ mod tests {
     }
 
     #[test]
+    fn reference_attachment_removes_the_entire_token_and_restores_the_byte_caret() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        use iced::widget::text_editor;
+        for prefix in ["Remember ", "Résumé 猫 "] {
+            let mut workspace =
+                super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+            workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+            let input = format!("{prefix}@Beacon");
+            let thread = workspace.assistant_thread_mut(Tab::Ask);
+            thread.draft = input.clone();
+            thread.draft_editor = text_editor::Content::with_text(&input);
+            thread.draft_editor.move_to(text_editor::Cursor {
+                position: text_editor::Position {
+                    line: 0,
+                    column: input.len(),
+                },
+                selection: None,
+            });
+            assert_eq!(
+                workspace.assistant_reference_query(),
+                Some((prefix.len()..input.len(), "beacon".into()))
+            );
+            workspace.update(Msg::MoveAssistantReference(1));
+            workspace.update(Msg::MoveAssistantReference(-1));
+            workspace.update(Msg::AttachAssistantReference("chapter-one".into()));
+            let thread = workspace.assistant_thread(Tab::Ask).unwrap();
+            assert_eq!(thread.draft, prefix);
+            assert_eq!(thread.draft_editor.text(), prefix);
+            assert_eq!(thread.draft_editor.cursor().position.column, prefix.len());
+            assert!(thread.pinned_context.contains("chapter-one"));
+        }
+    }
+
+    #[test]
     fn assistant_conversations_restore_without_resending_interrupted_requests() {
         let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
         let saved = parchmint_ui_api::AssistantConversationState {
@@ -12226,6 +14268,7 @@ mod tests {
                 active: true,
                 research_import: None,
                 draft: "newer draft".into(),
+                prompt_history: vec!["unfinished question".into()],
                 turns: Vec::new(),
                 note_proposal: Some("proposed note".into()),
                 interrupted_prompts: vec!["unfinished question".into()],
@@ -12577,6 +14620,119 @@ mod tests {
         workspace.accept_assistant_history_status(Ok(false));
         assert!(!workspace.assistant_history_check_pending());
         assert_eq!(workspace.assistant_history_error(), None);
+    }
+
+    fn workspace_with_ask_answer_for_research_note() -> super::ProjectWorkspace {
+        use super::{AssistantDockTab as Tab, AssistantTurn, ProjectMessage as Msg};
+        let mut workspace = super::ProjectWorkspace::from_fixture(super::ProjectFixture::Explorer);
+        workspace.update(Msg::SelectAssistantTab(Tab::Ask));
+        workspace
+            .assistant_thread_mut(Tab::Ask)
+            .turns
+            .push(AssistantTurn {
+                mode: Tab::Ask,
+                question: "Explain harbor tides".into(),
+                result: parchmint_ui_api::AssistantWorkflowResult {
+                    response: parchmint_assistant_api::AssistantResponse {
+                        text: "# Harbor tides\nA generated explanation without web sources.".into(),
+                        project_citations: Vec::new(),
+                        unverified_project_citations: Vec::new(),
+                        web_citations: Vec::new(),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                    },
+                    check_report: None,
+                    check_report_invalid: false,
+                    context: Vec::new(),
+                    context_truncated: false,
+                    context_warnings: Vec::new(),
+                    estimated_cost_micros: None,
+                    estimated_period_total_micros: None,
+                    usage_warning: None,
+                    web_retrieved_at_unix_seconds: None,
+                    provider_binding: "fixture".into(),
+                    history_document_ids: None,
+                    notes_derived: false,
+                    edit_proposal_target: None,
+                },
+            });
+        workspace.update(Msg::SelectAssistantTab(Tab::Research));
+        workspace
+    }
+
+    #[test]
+    fn research_import_entry_points_preserve_edited_pending_and_uncertain_drafts() {
+        use super::{AssistantDockTab as Tab, ProjectMessage as Msg};
+        for (pending, uncertain) in [(false, false), (true, false), (false, true)] {
+            for manual in [false, true] {
+                let mut workspace = workspace_with_ask_answer_for_research_note();
+                let conversation_id = workspace
+                    .assistant_thread(Tab::Research)
+                    .unwrap()
+                    .id
+                    .clone();
+                let begin_answer = Msg::BeginResearchImport {
+                    conversation_id,
+                    turn: 0,
+                };
+                workspace.update(begin_answer.clone());
+                workspace.update(Msg::SetResearchImportTitle("Edited note title".into()));
+                let draft = workspace.research_import_mut().unwrap();
+                draft.answer = "Keep my edited note body".into();
+                draft.answer_editor = iced::widget::text_editor::Content::with_text(&draft.answer);
+                draft.pending = pending;
+                draft.uncertain = uncertain;
+                draft.error = Some("Keep existing save status".into());
+                let before = workspace.assistant_conversation_snapshot();
+                let effects = workspace.update(if manual {
+                    Msg::BeginManualResearchImport
+                } else {
+                    begin_answer
+                });
+                assert!(effects.is_empty());
+                assert_eq!(workspace.assistant_conversation_snapshot(), before);
+                let draft = workspace.research_import().unwrap();
+                assert_eq!(draft.answer_editor.text(), "Keep my edited note body");
+                assert_eq!((draft.pending, draft.uncertain), (pending, uncertain));
+                assert_eq!(draft.error.as_deref(), Some("Keep existing save status"));
+            }
+        }
+    }
+
+    #[test]
+    fn ask_answer_can_become_a_research_note_with_current_generation_timestamp() {
+        use super::{AssistantDockTab as Tab, ProjectEffect, ProjectMessage as Msg};
+        let mut workspace = workspace_with_ask_answer_for_research_note();
+        let thread = workspace.assistant_thread(Tab::Research).unwrap();
+        assert_eq!(thread.turns[0].mode, Tab::Ask);
+        let conversation_id = thread.id.clone();
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        workspace.update(Msg::BeginResearchImport {
+            conversation_id,
+            turn: 0,
+        });
+        let finished_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let draft = workspace.research_import().unwrap();
+        assert_eq!(draft.title, "Harbor tides");
+        assert_eq!(draft.form, super::ResearchImportForm::Summary);
+        assert!(draft.sources.is_empty());
+        assert!(draft.retrieved_at > 0);
+        assert!((started_at..=finished_at).contains(&draft.retrieved_at));
+        let generated_at = draft.retrieved_at;
+        let effects = workspace.update(Msg::ConfirmResearchImport);
+        assert!(matches!(
+            &effects[..],
+            [ProjectEffect::ImportResearch { answer, sources, retrieved_at, .. }]
+                if answer.contains("A generated explanation")
+                    && sources.is_empty()
+                    && *retrieved_at == generated_at
+        ));
     }
 
     #[test]
@@ -16024,6 +18180,7 @@ mod tests {
                     iced::widget::Space::new().into(),
                     &layout,
                     [true; 3],
+                    None,
                 ));
             }
             eprintln!(
@@ -16965,6 +19122,59 @@ mod tests {
         assert_eq!(workspace.history.group_filter.as_deref(), Some("part-one"));
         workspace.update(ProjectMessage::SetHistoryDocumentFilter(None));
         assert!(workspace.history.group_filter.is_none());
+    }
+
+    #[test]
+    fn assistant_provider_changes_reset_nondefault_models_and_clear_only_changed_provider_keys() {
+        use parchmint_preferences::{AssistantPreferences, AssistantProvider};
+
+        let mut workspace = ProjectWorkspace::from_fixture(ProjectFixture::Explorer);
+        workspace.update(ProjectMessage::SetAssistantModel(
+            "gpt-custom-selection".into(),
+        ));
+        workspace.update(ProjectMessage::SetAssistantKey(AssistantSecretDraft::new(
+            "unsaved-openai-key".into(),
+        )));
+        let old_profile = workspace.assistant_settings().profile.clone();
+        workspace.assistant_settings_mut().models_profile = Some(old_profile);
+        workspace.update(ProjectMessage::SetAssistantProvider(
+            AssistantProvider::Anthropic,
+        ));
+        let settings = workspace.assistant_settings();
+        assert_eq!(
+            settings.profile.model,
+            parchmint_preferences::DEFAULT_ANTHROPIC_MODEL
+        );
+        assert!(settings.key.expose().is_empty());
+        assert_ne!(settings.models_profile.as_ref(), Some(&settings.profile));
+
+        workspace.update(ProjectMessage::SetAssistantModel(
+            "claude-custom-selection".into(),
+        ));
+        workspace.update(ProjectMessage::SetAssistantKey(AssistantSecretDraft::new(
+            "unsaved-anthropic-key".into(),
+        )));
+        workspace.update(ProjectMessage::SetAssistantProvider(
+            AssistantProvider::Anthropic,
+        ));
+        assert_eq!(
+            workspace.assistant_settings().profile.model,
+            "claude-custom-selection"
+        );
+        assert_eq!(
+            workspace.assistant_settings().key.expose(),
+            "unsaved-anthropic-key"
+        );
+
+        workspace.update(ProjectMessage::SetAssistantProvider(
+            AssistantProvider::OpenAi,
+        ));
+        assert_eq!(
+            workspace.assistant_settings().profile.model,
+            AssistantPreferences::default().model
+        );
+        assert!(workspace.assistant_settings().key.expose().is_empty());
+        assert!(workspace.assistant_settings().dirty);
     }
 
     #[test]

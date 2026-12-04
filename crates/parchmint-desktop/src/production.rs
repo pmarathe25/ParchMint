@@ -111,6 +111,9 @@ mod assistant_config;
 mod assistant_conversations;
 mod assistant_workflow;
 mod composition;
+mod github_api;
+mod github_review;
+mod github_sync;
 #[cfg(feature = "interaction-harness")]
 mod interaction_harness;
 mod native_callbacks;
@@ -187,6 +190,10 @@ pub enum ProductionObservation {
 struct ControlState {
     faults: BTreeMap<ProductionFaultPoint, VecDeque<ProductionFaultKind>>,
     observations: Vec<ProductionObservation>,
+    #[cfg(feature = "interaction-harness")]
+    github: Option<(parchmint_ui_api::GitHubRepository, PathBuf)>,
+    #[cfg(feature = "interaction-harness")]
+    manual_github_probes: bool,
 }
 
 /// Shared observation and one-shot fault controls.
@@ -209,6 +216,66 @@ impl Default for ProductionControls {
 impl ProductionControls {
     fn disabled() -> Self {
         Self { state: None }
+    }
+
+    /// Configure a disposable bare remote for the production interaction harness.
+    #[cfg(feature = "interaction-harness")]
+    pub fn set_github_remote(&self, path: &Path, full_name: String) -> Result<(), String> {
+        parchmint_history_git2::HistoryRemote::create_local_for_tests(path)
+            .map_err(|error| error.to_string())?;
+        let id = parchmint_ui_api::GitHubRepositoryId(1);
+        self.state
+            .as_ref()
+            .ok_or("GitHub controls require an interaction harness")?
+            .lock()
+            .map_err(|_| "production controls mutex poisoned")?
+            .github = Some((
+            parchmint_ui_api::GitHubRepository { id, full_name },
+            path.to_owned(),
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "interaction-harness")]
+    pub(super) fn github_repository(&self) -> Option<parchmint_ui_api::GitHubRepository> {
+        let state = self.state.as_ref()?.lock().ok()?;
+        let (repo, _) = state.github.as_ref()?;
+        Some(repo.clone())
+    }
+
+    /// Drive GitHub sync explicitly for projects opened after this call.
+    #[cfg(feature = "interaction-harness")]
+    pub fn set_manual_github_probes(&self) -> Result<(), String> {
+        self.state
+            .as_ref()
+            .ok_or("GitHub controls require an interaction harness")?
+            .lock()
+            .map_err(|_| "production controls mutex poisoned")?
+            .manual_github_probes = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "interaction-harness")]
+    pub(super) fn uses_manual_github_probes(&self) -> bool {
+        self.state
+            .as_ref()
+            .and_then(|state| state.lock().ok())
+            .is_some_and(|state| state.manual_github_probes || state.github.is_some())
+    }
+
+    #[cfg(feature = "interaction-harness")]
+    pub(super) fn github_remote(
+        &self,
+        repository: u64,
+    ) -> Option<parchmint_history_git2::HistoryRemote> {
+        let state = self.state.as_ref()?.lock().ok()?;
+        let (entry, path) = state.github.as_ref()?;
+        if entry.id.0 != repository {
+            return None;
+        }
+        let path = path.clone();
+        drop(state);
+        parchmint_history_git2::HistoryRemote::local_for_tests(&path).ok()
     }
 
     pub fn fail_next(&self, point: ProductionFaultPoint, kind: ProductionFaultKind) {

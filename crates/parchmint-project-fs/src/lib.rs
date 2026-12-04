@@ -29,6 +29,8 @@ const ROOT_ID_PATH: &str = ".parchmint/root-id";
 const LOCK_PATH: &str = ".parchmint/write.lock";
 const TRANSACTIONS_PATH: &str = ".parchmint/transactions";
 const RECORD_NAME: &str = "record.bin";
+// Only paths and hashes go in this journal. Document bytes live in separate files.
+const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const RECORD_MAGIC_V1: &[u8; 8] = b"PMTXN001";
 const RECORD_MAGIC_V2: &[u8; 8] = b"PMTXN002";
 
@@ -153,7 +155,6 @@ impl Drop for ProjectLockLease {
         };
         if read_lock_token(&mut file, &self.path).as_deref() == Ok(self.token.as_str()) {
             let _ = file.set_len(0);
-            let _ = file.sync_all();
         }
         // A concurrent capability check can retain the file handle after this
         // lease ends. Release the OS lock at the lease boundary instead of
@@ -199,13 +200,18 @@ impl NativeProjectFileSystem {
         path: &CanonicalRelativePath,
         limit: u64,
     ) -> Result<Vec<u8>, FsError> {
-        verify_lock_owner(root)?;
         let checked = checked_target(root, path, false)?;
         if checked.identity == FileIdentity::MISSING {
             return Err(FsError::Missing { path: checked.path });
         }
         let file = File::open(&checked.path)
             .map_err(|error| FsError::io("open canonical resource", &checked.path, error))?;
+        if checked.identity.length > limit {
+            return Err(FsError::Corrupt {
+                path: checked.path,
+                reason: "resource exceeds its size limit".into(),
+            });
+        }
         let mut bytes = Vec::new();
         file.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
@@ -280,21 +286,7 @@ impl ProjectFileSystem for NativeProjectFileSystem {
         }
         let canonical = fs::canonicalize(&requested)
             .map_err(|error| FsError::io("canonicalize project root", &requested, error))?;
-        let root_id_path = canonical.join(ROOT_ID_PATH);
-        let root_id_text = fs::read_to_string(&root_id_path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                FsError::Missing {
-                    path: root_id_path.clone(),
-                }
-            } else {
-                FsError::io("read root identity", &root_id_path, error)
-            }
-        })?;
-        let root_id =
-            u64::from_str_radix(root_id_text.trim(), 16).map_err(|error| FsError::Corrupt {
-                path: root_id_path,
-                reason: error.to_string(),
-            })?;
+        let root_id = read_root_id(&canonical)?;
         let identity = file_identity(&canonical)?;
         acquire_lock(canonical, root_id, identity)
     }
@@ -304,7 +296,6 @@ impl ProjectFileSystem for NativeProjectFileSystem {
         root: &ProjectRootCapability,
         path: &CanonicalRelativePath,
     ) -> Result<Vec<u8>, FsError> {
-        verify_lock_owner(root)?;
         let checked = checked_target(root, path, false)?;
         if checked.identity == FileIdentity::MISSING {
             return Err(FsError::Missing { path: checked.path });
@@ -319,6 +310,15 @@ impl ProjectFileSystem for NativeProjectFileSystem {
     ) -> Result<Vec<SaveTransactionRecord>, FsError> {
         verify_lock_owner(root)?;
         let directory = root.path.join(TRANSACTIONS_PATH);
+        let identity = file_identity(&directory)?;
+        if identity == FileIdentity::MISSING {
+            return Ok(Vec::new());
+        }
+        if identity.kind != 1 {
+            return Err(FsError::UnsafePath {
+                path: directory.display().to_string(),
+            });
+        }
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -370,7 +370,20 @@ fn acquire_lock(
     identity: FileIdentity,
 ) -> Result<(ProjectRootCapability, ProjectLockLease), FsError> {
     let lock_path = path.join(LOCK_PATH);
-    let mut file = OpenOptions::new()
+    let expected = file_identity(&lock_path)?;
+    if expected != FileIdentity::MISSING && expected.kind != 2 {
+        return Err(FsError::UnsafePath {
+            path: lock_path.display().to_string(),
+        });
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options
         .create(true)
         .read(true)
         .write(true)
@@ -381,13 +394,38 @@ fn acquire_lock(
         TryLockError::WouldBlock => FsError::Locked { path: path.clone() },
         TryLockError::Error(error) => FsError::io("acquire project lock", &lock_path, error),
     })?;
+    let opened = file
+        .metadata()
+        .map_err(|error| FsError::io("inspect open lock", &lock_path, error))?;
+    if !same_file_node(
+        file_identity_from_metadata(&opened),
+        file_identity(&lock_path)?,
+    ) || !opened.is_file()
+        || is_link(&opened)
+    {
+        return Err(FsError::UnsafePath {
+            path: lock_path.display().to_string(),
+        });
+    }
+    #[cfg(unix)]
+    let link_count = std::os::unix::fs::MetadataExt::nlink(&opened);
+    #[cfg(windows)]
+    let link_count = winapi_util::file::information(&file)
+        .map_err(|error| FsError::io("inspect lock links", &lock_path, error))?
+        .number_of_links();
+    #[cfg(any(windows, unix))]
+    if link_count != 1 {
+        return Err(FsError::UnsafePath {
+            path: lock_path.display().to_string(),
+        });
+    }
     let token = format!("{}-{:016x}", std::process::id(), next_unique_id());
     file.set_len(0)
         .map_err(|error| FsError::io("clear project lock owner", &lock_path, error))?;
     file.write_all(token.as_bytes())
         .map_err(|error| FsError::io("record project lock owner", &lock_path, error))?;
-    file.sync_all()
-        .map_err(|error| FsError::io("flush project lock owner", &lock_path, error))?;
+    // The OS lock is the authority. Each acquisition replaces any token left
+    // by a crash, so its contents only need to be visible to live readers.
     let file = Arc::new(Mutex::new(file));
     let root = ProjectRootCapability {
         path,
@@ -408,7 +446,9 @@ fn read_lock_token(file: &mut File, path: &Path) -> Result<String, FsError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|error| FsError::io("seek project lock owner", path, error))?;
     let mut token = String::new();
-    file.read_to_string(&mut token)
+    // A decimal u32 PID, a dash and 16 hex digits occupy at most 27 bytes.
+    file.take(28)
+        .read_to_string(&mut token)
         .map_err(|error| FsError::io("read project lock owner", path, error))?;
     Ok(token)
 }
@@ -451,23 +491,55 @@ fn verify_root(root: &ProjectRootCapability) -> Result<(), FsError> {
             path: root.path.display().to_string(),
         });
     }
-    let identity_path = root.path.join(ROOT_ID_PATH);
-    let identity_metadata = fs::symlink_metadata(&identity_path)
-        .map_err(|error| FsError::io("inspect root identity", &identity_path, error))?;
-    if !identity_metadata.is_file() || identity_metadata.file_type().is_symlink() {
-        return Err(FsError::UnsafePath {
-            path: identity_path.display().to_string(),
-        });
-    }
-    let identity = fs::read_to_string(&identity_path)
-        .map_err(|error| FsError::io("read root identity", &identity_path, error))?;
-    if u64::from_str_radix(identity.trim(), 16) != Ok(root.root_id) {
+    if read_root_id(&root.path)? != root.root_id {
         return Err(FsError::Corrupt {
-            path: identity_path,
+            path: root.path.join(ROOT_ID_PATH),
             reason: "root identity changed".into(),
         });
     }
     Ok(())
+}
+
+fn read_root_id(root: &Path) -> Result<u64, FsError> {
+    let control = root.join(".parchmint");
+    let path = root.join(ROOT_ID_PATH);
+    for (node, expected_kind) in [(&control, 1), (&path, 2)] {
+        let identity = file_identity(node)?;
+        if identity == FileIdentity::MISSING {
+            return Err(FsError::Missing { path: node.clone() });
+        }
+        if identity.kind != expected_kind {
+            return Err(FsError::UnsafePath {
+                path: node.display().to_string(),
+            });
+        }
+    }
+    let mut text = String::new();
+    File::open(&path)
+        .and_then(|file| file.take(65).read_to_string(&mut text))
+        .map_err(|error| FsError::io("read root identity", &path, error))?;
+    if text.len() > 64 {
+        return Err(FsError::Corrupt {
+            path,
+            reason: "oversized root identity".into(),
+        });
+    }
+    u64::from_str_radix(text.trim(), 16).map_err(|error| FsError::Corrupt {
+        path,
+        reason: error.to_string(),
+    })
+}
+
+#[cfg(windows)]
+fn is_link(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
 }
 
 fn reject_symlink_chain(path: &Path) -> Result<(), FsError> {
@@ -548,7 +620,9 @@ fn file_identity(path: &Path) -> Result<FileIdentity, FsError> {
 }
 
 fn file_identity_from_metadata(metadata: &fs::Metadata) -> FileIdentity {
-    let kind = if metadata.is_dir() {
+    let kind = if is_link(metadata) {
+        3
+    } else if metadata.is_dir() {
         1
     } else if metadata.is_file() {
         2
@@ -610,13 +684,16 @@ fn sync_directory(path: &Path) -> Result<(), FsError> {
 }
 
 fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    copy_to_new_synced(path, bytes)
+}
+
+fn copy_to_new_synced(path: &Path, mut source: impl Read) -> Result<(), FsError> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|error| FsError::io("create file", path, error))?;
-    file.write_all(bytes)
-        .map_err(|error| FsError::io("write file", path, error))?;
+    io::copy(&mut source, &mut file).map_err(|error| FsError::io("write file", path, error))?;
     file.sync_all()
         .map_err(|error| FsError::io("flush file", path, error))
 }
@@ -637,6 +714,13 @@ struct ValidatedPlanPaths {
     deletions: Vec<CanonicalRelativePath>,
 }
 
+fn is_transaction_target(path: &CanonicalRelativePath) -> bool {
+    let name = path.as_str();
+    let root = name.split('/').next().unwrap_or_default();
+    !root.eq_ignore_ascii_case(".git")
+        && (!root.eq_ignore_ascii_case(".parchmint") || name == CONTROL_PATH)
+}
+
 fn validate_plan_paths(plan: &AtomicWritePlan) -> Result<ValidatedPlanPaths, WriteError> {
     if plan.writes.is_empty() && plan.deletions.is_empty() {
         return Err(WriteError::InvalidTransition);
@@ -646,6 +730,9 @@ fn validate_plan_paths(plan: &AtomicWritePlan) -> Result<ValidatedPlanPaths, Wri
     for write in &plan.writes {
         let path = CanonicalRelativePath::parse(&write.path)
             .map_err(|error| WriteError::UnsafePath(error.to_string()))?;
+        if !is_transaction_target(&path) {
+            return Err(WriteError::UnsafePath(path.to_string()));
+        }
         let key = portable_key(path.as_str());
         if let Some(first) = seen.insert(key, path.as_str().to_owned()) {
             return Err(WriteError::UnsafePath(format!(
@@ -659,6 +746,9 @@ fn validate_plan_paths(plan: &AtomicWritePlan) -> Result<ValidatedPlanPaths, Wri
     for deletion in &plan.deletions {
         let path = CanonicalRelativePath::parse(deletion)
             .map_err(|error| WriteError::UnsafePath(error.to_string()))?;
+        if !is_transaction_target(&path) {
+            return Err(WriteError::UnsafePath(path.to_string()));
+        }
         let key = portable_key(path.as_str());
         if let Some(first) = seen.insert(key, path.as_str().to_owned()) {
             return Err(WriteError::UnsafePath(format!(
@@ -676,6 +766,7 @@ fn validate_plan_paths(plan: &AtomicWritePlan) -> Result<ValidatedPlanPaths, Wri
 
 fn ensure_portable_component(directory: &Path, requested: &str) -> Result<(), FsError> {
     let requested_key = portable_key(requested);
+    let mut exact_name = false;
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -689,9 +780,28 @@ fn ensure_portable_component(directory: &Path, requested: &str) -> Result<(), Fs
                 path: entry.path().display().to_string(),
             });
         };
-        if portable_key(name) == requested_key && name != requested {
+        if name == requested {
+            exact_name = true;
+            continue;
+        }
+        let collides = if name.is_ascii() && requested.is_ascii() {
+            name.eq_ignore_ascii_case(requested)
+        } else {
+            portable_key(name) == requested_key
+        };
+        if collides {
             return Err(FsError::UnsafePath {
                 path: format!("{} collides with {requested:?}", entry.path().display()),
+            });
+        }
+    }
+    // Some filesystems also resolve alternate names, including NTFS short
+    // names. A target reachable only by an alias is not a canonical component.
+    if !exact_name {
+        let path = directory.join(requested);
+        if file_identity(&path)? != FileIdentity::MISSING {
+            return Err(FsError::UnsafePath {
+                path: path.display().to_string(),
             });
         }
     }
@@ -720,7 +830,7 @@ fn checked_target(
         ensure_portable_component(&directory, segment)?;
         let next = directory.join(segment);
         match fs::symlink_metadata(&next) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {}
             Ok(_) => {
                 return Err(FsError::UnsafePath {
                     path: next.display().to_string(),
@@ -954,7 +1064,7 @@ struct DiskTransaction {
 
 #[derive(Debug, Clone)]
 struct ActiveTransaction {
-    plan: AtomicWritePlan,
+    staged: StagedWrite,
     temporary: Vec<TemporaryFile>,
     disk: DiskTransaction,
     started: bool,
@@ -1029,11 +1139,11 @@ impl<F: AtomicFileOps> AtomicWriter for FsAtomicWriter<F> {
                 return Err(map_write_error(error));
             }
         };
-        let staged = StagedWrite::new(root.contract_root(), generation, plan.clone());
+        let staged = StagedWrite::new(root.contract_root(), generation, plan);
         self.state.lock().expect("writer state lock").staged.insert(
             generation,
             ActiveTransaction {
-                plan,
+                staged: staged.clone(),
                 temporary,
                 disk,
                 started: false,
@@ -1047,9 +1157,7 @@ impl<F: AtomicFileOps> AtomicWriter for FsAtomicWriter<F> {
         let valid = state
             .staged
             .get(&staged.generation())
-            .is_some_and(|transaction| {
-                staged.root().id() == transaction.disk.root_id && staged.plan() == &transaction.plan
-            });
+            .is_some_and(|transaction| staged == &transaction.staged);
         ValidationReport::new(valid)
     }
 
@@ -1079,7 +1187,7 @@ impl<F: AtomicFileOps> AtomicWriter for FsAtomicWriter<F> {
             if transaction.disk.root_id != staged.root().id() {
                 return Err(WriteError::ForeignRoot);
             }
-            if transaction.plan != *staged.plan() {
+            if transaction.staged != staged {
                 return Err(WriteError::InvalidTransition);
             }
             transaction.started = true;
@@ -1129,7 +1237,7 @@ impl<F: AtomicFileOps> AtomicWriter for FsAtomicWriter<F> {
             if transaction.disk.root_id != staged.root().id() {
                 return Err(WriteError::ForeignRoot);
             }
-            if transaction.started || transaction.plan != *staged.plan() {
+            if transaction.started || transaction.staged != staged {
                 return Err(WriteError::InvalidTransition);
             }
             state
@@ -1181,9 +1289,8 @@ fn persist_transaction(
 ) -> Result<DiskTransaction, FsError> {
     verify_lock_owner(root)?;
     let transactions = root.path.join(TRANSACTIONS_PATH);
-    fs::create_dir_all(&transactions)
-        .map_err(|error| FsError::io("create transaction directory", &transactions, error))?;
     let directory = transaction_directory(root, generation);
+    checked_target(root, &relative_from_root(root, &directory)?, true)?;
     fs::create_dir(&directory)
         .map_err(|error| FsError::io("create transaction", &directory, error))?;
 
@@ -1194,11 +1301,11 @@ fn persist_transaction(
             let backup_relative = if file.target.identity == FileIdentity::MISSING {
                 None
             } else {
-                let bytes = fs::read(&file.target.path).map_err(|error| {
+                let source = File::open(&file.target.path).map_err(|error| {
                     FsError::io("read transaction backup", &file.target.path, error)
                 })?;
                 let backup_path = directory.join(format!("backup-{ordinal}"));
-                write_new_synced(&backup_path, &bytes)?;
+                copy_to_new_synced(&backup_path, source)?;
                 Some(relative_from_root(root, &backup_path)?)
             };
             items.push(TransactionItem {
@@ -1214,10 +1321,10 @@ fn persist_transaction(
             let backup_relative = if target.identity == FileIdentity::MISSING {
                 None
             } else {
-                let bytes = fs::read(&target.path)
+                let source = File::open(&target.path)
                     .map_err(|error| FsError::io("read deletion backup", &target.path, error))?;
                 let backup_path = directory.join(format!("backup-{}", temporary.len() + offset));
-                write_new_synced(&backup_path, &bytes)?;
+                copy_to_new_synced(&backup_path, source)?;
                 Some(relative_from_root(root, &backup_path)?)
             };
             deletions.push(TransactionDeletion {
@@ -1303,10 +1410,22 @@ fn encode_transaction(record: &DiskTransaction) -> Result<Vec<u8>, FsError> {
             None => bytes.push(0),
         }
     }
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(FsError::Corrupt {
+            path: PathBuf::from(RECORD_NAME),
+            reason: "transaction record exceeds its size limit".into(),
+        });
+    }
     Ok(bytes)
 }
 
 fn encode_string(output: &mut Vec<u8>, value: &str) -> Result<(), FsError> {
+    if output.len().saturating_add(4).saturating_add(value.len()) > MAX_RECORD_BYTES {
+        return Err(FsError::Corrupt {
+            path: PathBuf::from(RECORD_NAME),
+            reason: "transaction record exceeds its size limit".into(),
+        });
+    }
     let length = u32::try_from(value.len()).map_err(|error| FsError::Corrupt {
         path: PathBuf::from(RECORD_NAME),
         reason: error.to_string(),
@@ -1330,17 +1449,21 @@ fn read_transaction_file(
     root: &ProjectRootCapability,
     path: &Path,
 ) -> Result<DiskTransaction, FsError> {
-    verify_lock_owner(root)?;
-    let bytes = fs::read(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            FsError::Missing {
-                path: path.to_path_buf(),
-            }
-        } else {
-            FsError::io("read transaction record", path, error)
-        }
-    })?;
-    decode_transaction(path, &bytes)
+    let bytes = NativeProjectFileSystem::new().read_bounded(
+        root,
+        &relative_from_root(root, path)?,
+        MAX_RECORD_BYTES as u64,
+    )?;
+    let record = decode_transaction(path, &bytes)?;
+    if record.root_id != root.root_id
+        || path != transaction_directory(root, record.generation).join(RECORD_NAME)
+    {
+        return Err(FsError::Corrupt {
+            path: path.to_owned(),
+            reason: "transaction identity does not match its location".into(),
+        });
+    }
+    Ok(record)
 }
 
 fn decode_transaction(path: &Path, bytes: &[u8]) -> Result<DiskTransaction, FsError> {
@@ -1358,7 +1481,8 @@ fn decode_transaction(path: &Path, bytes: &[u8]) -> Result<DiskTransaction, FsEr
     let root_id = read_u64(&mut cursor, path)?;
     let generation = read_u64(&mut cursor, path)?;
     let count = read_u32(&mut cursor, path)?;
-    let mut items = Vec::with_capacity(count as usize);
+    // Allocate for decoded entries only. Counts and path lengths come from disk.
+    let mut items = Vec::new();
     for _ in 0..count {
         let relative = decode_relative(&mut cursor, path)?;
         let temp_relative = decode_relative(&mut cursor, path)?;
@@ -1390,7 +1514,6 @@ fn decode_transaction(path: &Path, bytes: &[u8]) -> Result<DiskTransaction, FsEr
     let mut deletions = Vec::new();
     if &magic == RECORD_MAGIC_V2 {
         let count = read_u32(&mut cursor, path)?;
-        deletions.reserve(count as usize);
         for _ in 0..count {
             let relative = decode_relative(&mut cursor, path)?;
             let mut present = [0];
@@ -1430,9 +1553,23 @@ fn decode_transaction(path: &Path, bytes: &[u8]) -> Result<DiskTransaction, FsEr
 }
 
 fn validate_transaction_paths(path: &Path, record: &DiskTransaction) -> Result<(), FsError> {
+    let mut targets = BTreeSet::new();
+    for target in record
+        .items
+        .iter()
+        .map(|item| &item.relative)
+        .chain(record.deletions.iter().map(|item| &item.relative))
+    {
+        if !is_transaction_target(target) || !targets.insert(portable_key(target.as_str())) {
+            return Err(FsError::Corrupt {
+                path: path.to_owned(),
+                reason: "reserved or duplicate transaction target".into(),
+            });
+        }
+    }
     let backup_prefix = format!("{TRANSACTIONS_PATH}/{}/backup-", record.generation);
     let temp_prefix = format!(".parchmint-{:016x}-{}-", record.root_id, record.generation);
-    for item in &record.items {
+    for (ordinal, item) in record.items.iter().enumerate() {
         let target_parent = item
             .relative
             .as_str()
@@ -1443,7 +1580,9 @@ fn validate_transaction_paths(path: &Path, record: &DiskTransaction) -> Result<(
             .as_str()
             .rsplit_once('/')
             .unwrap_or(("", item.temp_relative.as_str()));
-        if target_parent.unwrap_or("") != temp_parent || !temp_name.starts_with(&temp_prefix) {
+        if target_parent.unwrap_or("") != temp_parent
+            || temp_name != format!("{temp_prefix}{ordinal}.tmp")
+        {
             return Err(FsError::Corrupt {
                 path: path.to_path_buf(),
                 reason: "transaction temporary does not belong to its target".into(),
@@ -1452,7 +1591,7 @@ fn validate_transaction_paths(path: &Path, record: &DiskTransaction) -> Result<(
         if item
             .backup_relative
             .as_ref()
-            .is_some_and(|backup| !backup.as_str().starts_with(&backup_prefix))
+            .is_some_and(|backup| backup.as_str() != format!("{backup_prefix}{ordinal}"))
         {
             return Err(FsError::Corrupt {
                 path: path.to_path_buf(),
@@ -1460,11 +1599,12 @@ fn validate_transaction_paths(path: &Path, record: &DiskTransaction) -> Result<(
             });
         }
     }
-    for deletion in &record.deletions {
+    for (index, deletion) in record.deletions.iter().enumerate() {
+        let ordinal = record.items.len() + index;
         if deletion
             .backup_relative
             .as_ref()
-            .is_some_and(|backup| !backup.as_str().starts_with(&backup_prefix))
+            .is_some_and(|backup| backup.as_str() != format!("{backup_prefix}{ordinal}"))
         {
             return Err(FsError::Corrupt {
                 path: path.to_path_buf(),
@@ -1496,11 +1636,15 @@ fn decode_relative(
     record_path: &Path,
 ) -> Result<CanonicalRelativePath, FsError> {
     let length = read_u32(cursor, record_path)? as usize;
-    let mut bytes = vec![0; length];
-    cursor
-        .read_exact(&mut bytes)
-        .map_err(|error| corrupt_record(record_path, error))?;
-    let text = String::from_utf8(bytes).map_err(|error| FsError::Corrupt {
+    let start = cursor.position() as usize;
+    let bytes = cursor.get_ref()[start..]
+        .get(..length)
+        .ok_or_else(|| FsError::Corrupt {
+            path: record_path.to_path_buf(),
+            reason: "truncated transaction path".into(),
+        })?;
+    cursor.set_position((start + length) as u64);
+    let text = std::str::from_utf8(bytes).map_err(|error| FsError::Corrupt {
         path: record_path.to_path_buf(),
         reason: error.to_string(),
     })?;
@@ -1519,13 +1663,27 @@ fn corrupt_record(path: &Path, error: io::Error) -> FsError {
 
 fn target_hash(
     root: &ProjectRootCapability,
-    item: &TransactionItem,
+    relative: &CanonicalRelativePath,
 ) -> Result<Option<[u8; 32]>, FsError> {
-    let target = checked_target(root, &item.relative, false);
+    let target = checked_target(root, relative, false);
     match target {
-        Ok(target) if target.identity != FileIdentity::MISSING => fs::read(&target.path)
-            .map(|bytes| Some(Sha256::digest(bytes).into()))
-            .map_err(|error| FsError::io("read transaction target", target.path, error)),
+        Ok(target) if target.identity != FileIdentity::MISSING => {
+            let mut hash = Sha256::new();
+            let mut file = File::open(&target.path)
+                .map_err(|error| FsError::io("open transaction target", &target.path, error))?;
+            let mut buffer = [0; 8192];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => hash.update(&buffer[..count]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        return Err(FsError::io("read transaction target", &target.path, error));
+                    }
+                }
+            }
+            Ok(Some(hash.finalize().into()))
+        }
         Ok(_) | Err(FsError::Missing { .. }) => Ok(None),
         Err(error) => Err(error),
     }
@@ -1537,16 +1695,12 @@ fn reconcile_transaction<F: AtomicFileOps>(
     record: &DiskTransaction,
 ) -> Result<(), WriteError> {
     let writes_can_finish = record.items.iter().try_fold(true, |possible, item| {
-        let target_is_new =
-            target_hash(root, item).map_err(map_write_error)? == Some(item.new_hash);
-        let temp_exists = checked_target(root, &item.temp_relative, false)
-            .map(|target| target.identity != FileIdentity::MISSING)
-            .or_else(|error| match error {
-                FsError::Missing { .. } => Ok(false),
-                other => Err(other),
-            })
-            .map_err(map_write_error)?;
-        Ok::<_, WriteError>(possible && (target_is_new || temp_exists))
+        let matches = |path| {
+            target_hash(root, path)
+                .map(|hash| hash == Some(item.new_hash))
+                .map_err(map_write_error)
+        };
+        Ok::<_, WriteError>(possible && (matches(&item.relative)? || matches(&item.temp_relative)?))
     })?;
     let deletions_can_finish = record
         .deletions
@@ -1578,7 +1732,7 @@ fn reconcile_transaction<F: AtomicFileOps>(
     let can_finish_new = writes_can_finish && deletions_can_finish;
     if can_finish_new {
         for item in &record.items {
-            if target_hash(root, item).map_err(map_write_error)? == Some(item.new_hash) {
+            if target_hash(root, &item.relative).map_err(map_write_error)? == Some(item.new_hash) {
                 continue;
             }
             let target = checked_target(root, &item.relative, true).map_err(map_write_error)?;
@@ -1601,7 +1755,7 @@ fn reconcile_transaction<F: AtomicFileOps>(
     }
     if can_finish_new {
         for item in &record.items {
-            if target_hash(root, item).map_err(map_write_error)? != Some(item.new_hash) {
+            if target_hash(root, &item.relative).map_err(map_write_error)? != Some(item.new_hash) {
                 return Err(WriteError::Interrupted);
             }
         }
@@ -1697,9 +1851,13 @@ fn cleanup_transaction(
     root: &ProjectRootCapability,
     record: &DiskTransaction,
 ) -> Result<(), FsError> {
-    verify_lock_owner(root)?;
     for item in &record.items {
-        let temp = root.path.join(item.temp_relative.as_str());
+        // Successful replacement already consumed this file. Only traverse and
+        // validate its parent again when there is something left to remove.
+        if file_identity(&root.path.join(item.temp_relative.as_str()))? == FileIdentity::MISSING {
+            continue;
+        }
+        let temp = checked_target(root, &item.temp_relative, false)?.path;
         match fs::remove_file(&temp) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1707,6 +1865,7 @@ fn cleanup_transaction(
         }
     }
     let directory = transaction_directory(root, record.generation);
+    checked_target(root, &relative_from_root(root, &directory)?, false)?;
     fs::remove_dir_all(&directory)
         .map_err(|error| FsError::io("remove completed transaction", &directory, error))?;
     sync_directory(&root.path.join(TRANSACTIONS_PATH))
@@ -2030,6 +2189,42 @@ fn scan_document_index(
         documents.insert(DocumentId::new(id), relative);
     }
     Ok(documents)
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_rejects_truncated_counts_and_paths() {
+        for fields in [vec![1], vec![1, u32::MAX], vec![0, 1]] {
+            let mut bytes = RECORD_MAGIC_V2.to_vec();
+            bytes.extend_from_slice(&[0; 16]);
+            for field in fields {
+                bytes.extend_from_slice(&field.to_le_bytes());
+            }
+            assert!(matches!(
+                decode_transaction(Path::new(RECORD_NAME), &bytes),
+                Err(FsError::Corrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn journal_deletions_respect_control_and_history_directories() {
+        for reserved in [".parchmint/write.lock", ".GIT/config"] {
+            let record = DiskTransaction {
+                root_id: 1,
+                generation: 1,
+                items: Vec::new(),
+                deletions: vec![TransactionDeletion {
+                    relative: CanonicalRelativePath::parse(reserved).unwrap(),
+                    backup_relative: None,
+                }],
+            };
+            assert!(validate_transaction_paths(Path::new(RECORD_NAME), &record).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

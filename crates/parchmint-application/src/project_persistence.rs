@@ -3,7 +3,10 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fmt,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -207,6 +210,7 @@ pub enum ProjectPersistenceError {
     Save(String),
     History(String),
     OperationInProgress,
+    SyncedSnapshotNeedsReopen,
     UnknownSaveHandle,
     UnknownRecoveryAcceptance,
     StateUnavailable,
@@ -224,6 +228,9 @@ impl fmt::Display for ProjectPersistenceError {
             Self::History(reason) => write!(formatter, "History restore failed: {reason}"),
             Self::OperationInProgress => {
                 formatter.write_str("another project persistence operation is still pending")
+            }
+            Self::SyncedSnapshotNeedsReopen => {
+                formatter.write_str("reopen the project to finish applying the synced checkpoint")
             }
             Self::UnknownSaveHandle => formatter.write_str("save handle is not pending"),
             Self::UnknownRecoveryAcceptance => {
@@ -299,6 +306,7 @@ pub struct ProjectPersistenceCoordinator {
     pending_recovery: Mutex<BTreeMap<RecoveryAcceptance, PendingRecovery>>,
     next_handle: Mutex<u64>,
     workflow: Mutex<()>,
+    synced_snapshot_needs_reopen: AtomicBool,
 }
 
 fn continuity_evidence_changed() -> ProjectPersistenceError {
@@ -342,10 +350,7 @@ impl ProjectPersistenceCoordinator {
             self.validate_continuity_evidence(&project, &record)?;
         }
         after_validation();
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         self.commands
             .set_continuity_decision_if_current(
                 ProjectCommand::SetContinuityDecision {
@@ -431,6 +436,7 @@ impl ProjectPersistenceCoordinator {
             pending_recovery: Mutex::new(BTreeMap::new()),
             next_handle: Mutex::new(1),
             workflow: Mutex::new(()),
+            synced_snapshot_needs_reopen: AtomicBool::new(false),
         }
     }
 
@@ -488,10 +494,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         projection: CanonicalProjection,
     ) -> Result<DurableProjectionAck, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         self.commands.accept_editor_projection(&projection)?;
         let capture = self.commands.recovery_revision_request()?;
         let mut revisions = save_revisions(&capture, None);
@@ -562,11 +565,24 @@ impl ProjectPersistenceCoordinator {
         &self,
         kind: PersistenceSaveKind,
     ) -> Result<(PersistenceSaveHandle, PersistenceRevision), ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         self.request_save_inner(kind, None)
+    }
+
+    /// Establishes a canonical manifest for a project's first sync checkpoint,
+    /// including older projects whose manifest predates the stored outline.
+    pub fn request_initial_sync_checkpoint(
+        &self,
+    ) -> Result<(PersistenceSaveHandle, PersistenceRevision), ProjectPersistenceError> {
+        let _workflow = self.lock_workflow()?;
+        let (capture, snapshot) = self.commands.capture_save_state()?;
+        self.request_save_captured(
+            PersistenceSaveKind::Structural,
+            None,
+            capture,
+            snapshot,
+            true,
+        )
     }
 
     /// Starts an ordinary save only when the captured authored frontier is
@@ -576,10 +592,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         kind: PersistenceSaveKind,
     ) -> Result<Option<(PersistenceSaveHandle, PersistenceRevision)>, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         if !matches!(
             kind,
             PersistenceSaveKind::Autosave
@@ -591,7 +604,7 @@ impl ProjectPersistenceCoordinator {
         let Some((capture, snapshot)) = self.commands.capture_save_state_if_dirty()? else {
             return Ok(None);
         };
-        self.request_save_captured(kind, None, capture, snapshot)
+        self.request_save_captured(kind, None, capture, snapshot, false)
             .map(Some)
     }
 
@@ -605,7 +618,7 @@ impl ProjectPersistenceCoordinator {
         name: Option<SnapshotName>,
     ) -> Result<(PersistenceSaveHandle, PersistenceRevision), ProjectPersistenceError> {
         let (capture, snapshot) = self.commands.capture_save_state()?;
-        self.request_save_captured(kind, name, capture, snapshot)
+        self.request_save_captured(kind, name, capture, snapshot, false)
     }
 
     fn request_save_captured(
@@ -614,6 +627,7 @@ impl ProjectPersistenceCoordinator {
         name: Option<SnapshotName>,
         capture: RevisionedSaveRequest,
         snapshot: crate::AuthoredProjectSnapshot,
+        write_manifest: bool,
     ) -> Result<(PersistenceSaveHandle, PersistenceRevision), ProjectPersistenceError> {
         let project = snapshot.project;
         let loaded_documents = snapshot
@@ -637,7 +651,7 @@ impl ProjectPersistenceCoordinator {
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         let mut update = CanonicalDomainUpdate {
-            manifest: capture.dirty_resources.contains(Resource::Manifest),
+            manifest: write_manifest || capture.dirty_resources.contains(Resource::Manifest),
             styles: capture.dirty_resources.contains(Resource::Styles),
             dictionary: capture.dirty_resources.contains(Resource::Dictionary),
             research_originals: BTreeMap::new(),
@@ -812,23 +826,32 @@ impl ProjectPersistenceCoordinator {
                     .ok()?
                     .into_iter()
                     .find(|snapshot| capture.open_documents.contains_key(&snapshot.document_id))
-            })
-            .ok_or_else(|| {
-                ProjectPersistenceError::Application(
-                    "project has no document available for a revisioned save".into(),
-                )
-            })?;
-        let projection = CanonicalProjection::new(
-            projection.document_id,
-            projection.revision,
-            projection.body,
-            Vec::new(),
-            Vec::new(),
-            0,
-        );
+            });
         let request =
             materialize_patch_save_request(kind, name, &capture, revisions.clone(), &patch);
-        let ticket = self.editor.submit_save(&projection, request)?;
+        let ticket = match projection {
+            Some(document) => {
+                let projection = CanonicalProjection::new(
+                    document.document_id,
+                    document.revision,
+                    document.body,
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                );
+                self.editor.submit_save(&projection, request)?
+            }
+            None if kind == PersistenceSaveKind::Structural
+                && capture.open_documents.is_empty() =>
+            {
+                self.editor.submit_project_only_save(request)?
+            }
+            None => {
+                return Err(ProjectPersistenceError::Application(
+                    "project has no document available for a revisioned save".into(),
+                ));
+            }
+        };
         let handle = {
             let mut next = self
                 .next_handle
@@ -939,10 +962,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         request: CreateDocumentWorkflow,
     ) -> Result<CreatedDocumentRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         let command = crate::ProjectCommand::create_document(
             request.node,
             request.document,
@@ -964,10 +984,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         request: CreateResearchDocumentWorkflow,
     ) -> Result<CreatedDocumentRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         let current = self.commands.project()?;
         if current.nodes.section(request.document.parent)
             != Some(parchmint_domain::ProjectSection::Research)
@@ -1035,10 +1052,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         request: CreateResearchOriginalWorkflow,
     ) -> Result<CreatedDocumentRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         if request.bytes.len() as u64 > parchmint_domain::MAX_RESEARCH_ORIGINAL_BYTES
             || request.original.byte_length != request.bytes.len() as u64
             || request.original.sha256 != *ContentHash::of_bytes(&request.bytes).as_bytes()
@@ -1114,10 +1128,7 @@ impl ProjectPersistenceCoordinator {
         document: &CreateDocumentWorkflow,
         body: &str,
     ) -> Result<CreatedDocumentRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         let project = self.commands.project()?;
         let node = project.nodes.get(document.node).ok_or_else(|| {
             ProjectPersistenceError::Application("Research import is no longer available".into())
@@ -1153,10 +1164,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         request: DeleteSubtreesWorkflow,
     ) -> Result<DeletedSubtreesRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         let current = self.commands.project()?;
         let nodes = normalized_subtree_roots(&current, &request.nodes)?;
         if nodes.is_empty() || nodes.iter().any(|node| node.is_fixed_root()) {
@@ -1202,10 +1210,7 @@ impl ProjectPersistenceCoordinator {
         node: NodeId,
         plan: RestorePlan,
     ) -> Result<PersistenceSavedRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         let current = self.commands.project()?;
         let tombstone = current.deleted.get(&node).ok_or_else(|| {
             ProjectPersistenceError::Application("deleted item is no longer available".into())
@@ -1273,10 +1278,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         request: MoveNodesWorkflow,
     ) -> Result<PersistenceSavedRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         if request.moves.is_empty() {
             return Err(ProjectPersistenceError::Application(
                 "move workflow requires at least one node".to_owned(),
@@ -1307,10 +1309,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         request: DuplicateSubtreesWorkflow,
     ) -> Result<DuplicatedSubtreesRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         if !self
             .pending_saves
             .lock()
@@ -1563,10 +1562,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         name: String,
     ) -> Result<PersistenceSavedRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         let name = SnapshotName::new(name)
             .map_err(|error| ProjectPersistenceError::History(error.to_string()))?;
         let (handle, _) =
@@ -1582,10 +1578,7 @@ impl ProjectPersistenceCoordinator {
         document: DocumentId,
         plan: RestorePlan,
     ) -> Result<RestoredProjectRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         if !self
             .pending_saves
             .lock()
@@ -1641,10 +1634,7 @@ impl ProjectPersistenceCoordinator {
         &self,
         plan: RestorePlan,
     ) -> Result<RestoredProjectRevision, ProjectPersistenceError> {
-        let _workflow = self
-            .workflow
-            .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let _workflow = self.lock_workflow()?;
         if !self
             .pending_saves
             .lock()
@@ -1780,11 +1770,19 @@ impl ProjectPersistenceCoordinator {
             revisions,
             &encoding,
         );
-        let projection = documents.first().ok_or_else(|| {
-            ProjectPersistenceError::History(
-                "restored project does not contain a document".to_owned(),
-            )
-        })?;
+        let projection = documents
+            .iter()
+            .find(|document| {
+                request
+                    .revisions
+                    .open_documents
+                    .contains_key(&document.document_id)
+            })
+            .ok_or_else(|| {
+                ProjectPersistenceError::History(
+                    "restored project does not contain a document".to_owned(),
+                )
+            })?;
         let projection = CanonicalProjection::new(
             projection.document_id,
             projection.revision,
@@ -1851,6 +1849,145 @@ impl ProjectPersistenceCoordinator {
 
     pub fn status(&self) -> PersistenceStatus {
         persistence_status(self.editor.status())
+    }
+
+    /// Captures the application edit generation before a remote operation.
+    pub fn sync_generation(&self) -> Result<(u64, u64), ProjectPersistenceError> {
+        self.commands.authored_generation().map_err(Into::into)
+    }
+
+    /// A stored adoption intent owns recovery of the project's canonical
+    /// files when the write or ref replacement cannot finish this session.
+    pub fn require_reopen_for_sync(&self) {
+        self.synced_snapshot_needs_reopen
+            .store(true, Ordering::Release);
+    }
+
+    fn lock_workflow(&self) -> Result<MutexGuard<'_, ()>, ProjectPersistenceError> {
+        let workflow = self
+            .workflow
+            .lock()
+            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        if self.synced_snapshot_needs_reopen.load(Ordering::Acquire) {
+            return Err(ProjectPersistenceError::SyncedSnapshotNeedsReopen);
+        }
+        Ok(workflow)
+    }
+
+    /// Installs a validated exact checkpoint under the normal save workflow
+    /// lock. The storage adapter journals its file and ref change inside
+    /// `commit`. A pending save or any intervening edit keeps the live state
+    /// and canonical files on this device intact.
+    pub fn adopt_synced_snapshot(
+        &self,
+        generation: (u64, u64),
+        plan: &RestorePlan,
+        commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), ProjectPersistenceError> {
+        let _workflow = self.lock_workflow()?;
+        if !self
+            .pending_saves
+            .lock()
+            .map_err(|_| ProjectPersistenceError::StateUnavailable)?
+            .is_empty()
+            || !self
+                .pending_recovery
+                .lock()
+                .map_err(|_| ProjectPersistenceError::StateUnavailable)?
+                .is_empty()
+            || self.editor.status().recovery_isolation.is_some()
+        {
+            return Err(ProjectPersistenceError::OperationInProgress);
+        }
+        let resources = validated_restore_resources(plan)?;
+        let current = self.commands.authored_snapshot()?;
+        let (project, paths, frontier, bodies, comments) =
+            decode_restored_project(current.project.id, &resources)?;
+        let visibility: BTreeMap<_, _> = current
+            .document_summaries
+            .iter()
+            .map(|summary| (summary.document_id, summary.visibility))
+            .collect();
+        let mut documents: Vec<_> = bodies
+            .into_iter()
+            .map(|(document_id, body)| DocumentSnapshot {
+                document_id,
+                body,
+                comments: comments.get(&document_id).cloned().unwrap_or_default(),
+                revision: EditorRevision::from(
+                    frontier
+                        .document_revisions
+                        .get(&document_id)
+                        .copied()
+                        .unwrap_or_default(),
+                ),
+                visibility: visibility
+                    .get(&document_id)
+                    .copied()
+                    .unwrap_or(crate::DocumentVisibility::Closed),
+            })
+            .collect();
+        if !documents
+            .iter()
+            .any(|document| document.visibility == crate::DocumentVisibility::Open)
+            && let Some(first) = documents.first_mut()
+        {
+            first.visibility = crate::DocumentVisibility::Open;
+        }
+        let complete_resources = canonical_resource_metadata(&resources, &paths, &frontier);
+        let mut base = RecoveryBaseSnapshot {
+            revisions: parchmint_recovery_api::RecoveryRevisionVector::new(
+                ProjectRevision::from(frontier.recovery_project_revision),
+                documents
+                    .iter()
+                    .map(|document| {
+                        (
+                            document.document_id,
+                            parchmint_recovery_api::DocumentRevision::from(
+                                document.revision.value(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            ),
+            hashes: complete_resources
+                .values()
+                .map(|resource| (resource.resource.clone(), resource.hash))
+                .collect(),
+        };
+        for (document, path) in &paths.documents {
+            let document_id = stable_id_text(document.as_bytes());
+            let annotations_path =
+                CanonicalRelativePath::parse(format!("annotations/{document_id}.json"))?;
+            let notes = resources.get(&annotations_path).map(Vec::as_slice);
+            base.hashes.insert(
+                parchmint_project_format::ResourceId::DocumentById { document_id },
+                recovery_document_content_hash(&resources[path], notes),
+            );
+        }
+        self.commands
+            .replace_unmodified_project(generation, project, documents, || {
+                let mut canonical = self
+                    .canonical
+                    .lock()
+                    .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+                let mut previous_base = self
+                    .recovery_base
+                    .lock()
+                    .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+                self.editor.retire_recovery_through(&previous_base)?;
+                commit().map_err(ProjectPersistenceError::Save)?;
+                self.editor.reset_synced_frontier(&base)?;
+                *canonical = CanonicalState {
+                    resources,
+                    complete_resources,
+                    paths,
+                    frontier,
+                    retired_originals: BTreeMap::new(),
+                };
+                *previous_base = base;
+                Ok(())
+            })
     }
 
     pub fn canonical_text(&self, path: &str) -> Result<Option<String>, ProjectPersistenceError> {

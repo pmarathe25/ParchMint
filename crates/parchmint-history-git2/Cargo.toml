@@ -10,10 +10,18 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-control = []
+
 [dependencies]
-git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2"] }
-libz-sys = { version = "=1.1.29", default-features = false, features = ["libc", "static"] }
+git2 = { version = "=0.21.0", default-features = false, features = ["https", "vendored-libgit2", "vendored-openssl"] }
+libz-sys = { version = "=1.1.33", default-features = false, features = ["libc", "static"] }
 parchmint-history-api = { path = "../parchmint-history-api" }
 parchmint-project-format = { path = "../parchmint-project-format" }
 parchmint-project-fs = { path = "../parchmint-project-fs" }
 parchmint-project-repository = { path = "../parchmint-project-repository" }
+tempfile = "=3.27.0"
+
+[dev-dependencies]
+parchmint-domain = { path = "../parchmint-domain" }
+parchmint-save = { path = "../parchmint-save" }

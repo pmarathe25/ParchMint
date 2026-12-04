@@ -410,6 +410,7 @@ impl HistoryCheckpointRow {
                 CheckpointCategory::StructuralChange => HistoryCheckpointCategory::StructuralChange,
                 CheckpointCategory::NamedSnapshot => HistoryCheckpointCategory::NamedSnapshot,
                 CheckpointCategory::Restoration => HistoryCheckpointCategory::Restoration,
+                CheckpointCategory::Combined => HistoryCheckpointCategory::Combined,
             },
             affected_document_ids: summary
                 .affected_documents

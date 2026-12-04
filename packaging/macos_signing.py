@@ -11,8 +11,7 @@ def configure():
                 "APPLE_ID", "APPLE_PASSWORD", "TEAM_ID")
     missing = [name for name in required if not os.environ.get(name)]
     if len(missing) == len(required):
-        print("No Apple credentials configured; building with an ad hoc signature (not notarized).")
-        return
+        raise SystemExit("macOS release signing credentials are required")
     if missing:
         raise SystemExit("Incomplete macOS signing configuration; missing: " + ", ".join(missing))
     temporary = Path(os.environ["RUNNER_TEMP"])

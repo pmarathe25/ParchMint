@@ -11,6 +11,8 @@ relevant linked documentation before editing. Tests define supported behavior.
 - [User guide](docs/user-guide.md): application workflows.
 - [Architecture](docs/architecture/architecture.md): flow, ownership, and crate
   boundaries.
+- For user-facing UI changes, read the [visual language](docs/design-language.md)
+  and inspect how the closest existing screen handles the same interaction.
 
 ## Read the component guide
 

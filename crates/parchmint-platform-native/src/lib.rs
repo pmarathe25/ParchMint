@@ -64,6 +64,7 @@ impl Error for PlatformStartupError {}
 #[cfg_attr(feature = "interaction-harness", derive(Clone))]
 pub struct NativePlatform {
     pub credentials: Arc<dyn CredentialStore>,
+    pub github_credentials: Arc<dyn CredentialStore>,
     pub dialogs: Arc<dyn DialogService>,
     pub menus: Arc<dyn MenuService>,
     pub menu_activations: Arc<dyn MenuActivationService>,
@@ -106,7 +107,12 @@ impl NativePlatform {
         #[cfg(target_os = "macos")]
         native_menu::register_activation_target(&services);
         let platform = Self {
-            credentials: Arc::new(credentials::NativeCredentialStore::default()),
+            credentials: Arc::new(credentials::NativeCredentialStore::new(
+                "ParchMint AI assistant",
+            )),
+            github_credentials: Arc::new(credentials::NativeCredentialStore::new(
+                "ParchMint GitHub",
+            )),
             dialogs: services.clone(),
             menus: services.clone(),
             menu_activations: services.clone(),

@@ -17,7 +17,8 @@ minimal, reveal detail when needed, and remove completed items from this list.
   input, bidirectional editing, and optional grammar assistance.
 - **Export:** Presets, partial export, contents and front matter, ebook and print
   formats.
-- **History:** Partial restore, remote backup, integrity tools, and retention rules.
+- **History:** [Connect GitHub](connect-github.md) for project sync, remote backup,
+  and conflict recovery. Partial restore, integrity tools, and retention rules.
 - **Workspace:** Saved arrangements, richer planning views, themes, density, and
   settings search when the settings inventory warrants it.
 - **Distribution:** More architectures, signing, notarization, and automatic updates.

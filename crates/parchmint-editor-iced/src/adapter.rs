@@ -630,6 +630,22 @@ impl EditorIcedAdapter {
         self.with_session(session, |state| Ok(state.core.revision()))
     }
 
+    /// Validates an owned selection attachment in its original shared session.
+    /// Does not read, move, or replace a view's live selection.
+    pub fn validate_text_attachment(
+        &self,
+        session: SharedEditorSession,
+        captured_revision: EditorRevision,
+        captured_range: EditorSelection,
+        expected_text: &str,
+    ) -> Result<(EditorRevision, EditorSelection), EditorError> {
+        self.with_session(session, |state| {
+            state
+                .core
+                .validate_text_attachment(captured_revision, captured_range, expected_text)
+        })
+    }
+
     pub fn active_inline_marks(
         &self,
         session: SharedEditorSession,
@@ -1260,6 +1276,29 @@ mod tests {
     use super::*;
     use iced::futures::executor::block_on;
     use parchmint_editor_api::DocumentId;
+
+    #[test]
+    fn text_attachment_validation_requires_its_original_live_session() {
+        let adapter = EditorIcedAdapter::new(EditorIcedConfig::default()).unwrap();
+        let document = DocumentId::from_bytes([81; 16]);
+        let session = adapter
+            .open_session(CanonicalDocumentLoad::new(document, "<p>amber beacon</p>"))
+            .unwrap();
+        let range = EditorSelection::new(0.into(), 12.into());
+        assert_eq!(
+            adapter.validate_text_attachment(session.clone(), 0.into(), range, "amber beacon"),
+            Ok((0.into(), range))
+        );
+        block_on(adapter.close(session.clone()));
+        let reopened = adapter
+            .open_session(CanonicalDocumentLoad::new(document, "<p>amber beacon</p>"))
+            .unwrap();
+        assert_ne!(session, reopened);
+        assert!(matches!(
+            adapter.validate_text_attachment(session, 0.into(), range, "amber beacon"),
+            Err(EditorError::Closed)
+        ));
+    }
 
     #[test]
     fn closing_sessions_releases_documents_and_preserves_closed_capabilities() {

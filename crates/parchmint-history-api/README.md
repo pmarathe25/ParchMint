@@ -19,6 +19,10 @@ Named snapshots can create a checkpoint even when files have not changed.
 Other saves reuse the current checkpoint when only manifest revision counters or
 recovery bookkeeping differ. Current files retain the latest bookkeeping.
 
+A combined checkpoint records the published and independent draft as separate
+parents even when the resolved content matches one of them exactly. The
+`originals` query supplies both checkpoint IDs for History preview and restore.
+
 Checkpoints contain the manifest, documents, styles, project dictionary,
 annotations, deletion tombstones, and format control. Recovery, caches, workspace
 layout, appearance, and the global dictionary stay outside History.

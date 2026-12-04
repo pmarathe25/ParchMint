@@ -113,6 +113,14 @@ impl HistoryStore for ControlledHistory {
         self.observed("checkpoint", self.inner.checkpoint(input))
     }
 
+    fn originals(
+        &self,
+        checkpoint: history::CheckpointId,
+    ) -> Result<Option<history::CheckpointOriginals>, history::HistoryError> {
+        self.before("read originals")?;
+        self.observed("read originals", self.inner.originals(checkpoint))
+    }
+
     fn list(
         &self,
         query: history::HistoryPageQuery,
@@ -569,6 +577,13 @@ pub struct ProductionProjectSession {
 }
 
 impl ProductionProjectSession {
+    #[cfg(test)]
+    pub(super) fn test_root(&self) -> parchmint_project_fs::ProjectRootCapability {
+        self._repository
+            .active_root()
+            .expect("production write lease")
+    }
+
     pub const fn project_id(&self) -> ProjectId {
         self.project_id
     }
@@ -751,6 +766,13 @@ impl ProjectFilesystemService for ProductionProjectFilesystem {
             .checked_path()
             .map_err(|error| ProjectFilesystemError::failed("authorize root", error.to_string()))?
             .to_path_buf();
+        super::github_sync::recover_adoption(
+            &root,
+            &Git2HistoryStore::new(root.clone()),
+            &self.shared.github_sync_data,
+            project_id(&root, &BTreeMap::new()),
+        )
+        .map_err(|error| ProjectFilesystemError::failed("resume synced checkpoint", error))?;
         let resources = canonical_resources(&root)?;
         let project_id = project_id(&root, &resources.metadata);
         let (
@@ -801,7 +823,8 @@ impl ProjectFilesystemService for ProductionProjectFilesystem {
         ));
 
         let history = Arc::new(ControlledHistory {
-            inner: Git2HistoryStore::new(root.clone()),
+            inner: Git2HistoryStore::new(root.clone())
+                .with_device_alias(self.shared.github_device_alias.clone()),
             controls: self.shared.controls.clone(),
         });
         let history_root = HistoryRoot::new(history_root_id(project_id));
@@ -882,7 +905,7 @@ impl ProjectFilesystemService for ProductionProjectFilesystem {
             .map_err(|error| {
                 ProjectFilesystemError::failed("hydrate live search", error.to_string())
             })?;
-        let writer = Arc::new(FsAtomicWriter::new(NativeAtomicFileOps::new(root)));
+        let writer = Arc::new(FsAtomicWriter::new(NativeAtomicFileOps::new(root.clone())));
         let save = Arc::new(
             ProjectSaveCoordinator::new(project_id, writer, history.clone(), recovery.clone())
                 .map_err(|error| {
@@ -970,7 +993,7 @@ impl ProjectFilesystemService for ProductionProjectFilesystem {
                 ProductionHistoryStatus::Unavailable { problem, .. } => Some(problem.clone()),
             },
         });
-        let ui_services = ProjectUiServices::new(
+        let mut ui_services = ProjectUiServices::new(
             UiApplicationServices::new(refreshing_commands.clone(), refreshing_commands),
             query.clone(),
             history.clone(),
@@ -1000,6 +1023,19 @@ impl ProjectFilesystemService for ProductionProjectFilesystem {
                 &root_path,
             )),
         }));
+        if let Some(credentials) = self.shared.platform.github_credentials.clone() {
+            let github = super::github_sync::GitHubSync::new(
+                root,
+                project_persistence.clone(),
+                save.clone(),
+                credentials,
+                project_id,
+                search.clone(),
+                &self.shared,
+            )
+            .map_err(|error| ProjectFilesystemError::failed("initialize project sync", error))?;
+            ui_services = ui_services.with_github_sync(github);
+        }
 
         self.shared
             .controls
@@ -1707,7 +1743,7 @@ fn searchable_text(html: &str) -> String {
     text
 }
 
-fn project_id(
+pub(super) fn project_id(
     root: &parchmint_project_fs::ProjectRootCapability,
     resources: &BTreeMap<CanonicalRelativePath, Vec<u8>>,
 ) -> ProjectId {
@@ -1771,7 +1807,7 @@ fn stable_id(namespace: &[u8], value: &[u8]) -> [u8; 16] {
     id
 }
 
-fn history_root_id(project: ProjectId) -> u64 {
+pub(super) fn history_root_id(project: ProjectId) -> u64 {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&project.as_bytes()[..8]);
     u64::from_be_bytes(bytes)

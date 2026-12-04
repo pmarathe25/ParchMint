@@ -16,17 +16,20 @@ use git2::{
     Signature, Time,
 };
 use parchmint_history_api::{
-    CheckpointCategory, CheckpointId, CheckpointInput, CheckpointIntentHash, CheckpointResource,
-    CheckpointSummary, HistoryCursor, HistoryError, HistoryIntegrityReport, HistoryPage,
-    HistoryPageQuery, HistoryReinitializeAvailability, HistoryReinitializeReport, HistoryState,
-    HistoryStore, MaintenanceBudget, MaintenanceReport, RestorePlan, SnapshotName, SnapshotPreview,
-    SnapshotResourcePaths,
+    CheckpointCategory, CheckpointId, CheckpointInput, CheckpointIntentHash, CheckpointOriginals,
+    CheckpointResource, CheckpointSummary, HistoryCursor, HistoryError, HistoryIntegrityReport,
+    HistoryPage, HistoryPageQuery, HistoryReinitializeAvailability, HistoryReinitializeReport,
+    HistoryState, HistoryStore, MaintenanceBudget, MaintenanceReport, RestorePlan, SnapshotName,
+    SnapshotPreview, SnapshotResourcePaths,
 };
 use parchmint_project_format::{CanonicalRelativePath, ContentHash, ProjectFormatCodec};
 use parchmint_project_fs::{
     NativeProjectFileSystem, ProjectFileSystem, ProjectRootCapability as NativeProjectRoot,
 };
 use parchmint_project_repository::{AtomicWritePlan, ProjectRootCapability, StagedResource};
+
+mod sync;
+pub use sync::{HistoryRelation, HistoryRemote, RemoteHistory, RemoteHistoryInspection};
 
 const MAIN_REF: &str = "refs/heads/main";
 const FORMAT_MARKER: &str = "parchmint.historyFormat";
@@ -48,6 +51,7 @@ static NEXT_PACK_VERIFICATION: AtomicU64 = AtomicU64::new(0);
 pub struct Git2HistoryStore {
     root: NativeProjectRoot,
     gate: OnceLock<RepositoryGate>,
+    device_alias: Option<Arc<str>>,
 }
 
 impl Git2HistoryStore {
@@ -55,7 +59,18 @@ impl Git2HistoryStore {
         Self {
             root,
             gate: OnceLock::new(),
+            device_alias: None,
         }
+    }
+
+    /// Pseudonymous device label in newly authored checkpoints.
+    pub fn with_device_alias(mut self, alias: Option<Arc<str>>) -> Self {
+        self.device_alias = alias.filter(|alias| valid_device_alias(alias));
+        self
+    }
+
+    fn checkpoint_author(&self) -> &str {
+        self.device_alias.as_deref().unwrap_or("ParchMint")
     }
 
     fn run_serialized<T>(
@@ -193,18 +208,20 @@ impl HistoryStore for Git2HistoryStore {
     fn checkpoint(&self, input: CheckpointInput) -> Result<CheckpointId, HistoryError> {
         self.run_serialized("checkpoint", |root| {
             input.validate()?;
+            if input.category == CheckpointCategory::Combined {
+                return Err(invalid_originals("requires two originals"));
+            }
             validate_resource_paths(input.resources.keys())?;
             let repository = open_repository(root)?;
             let affected_documents = canonical_documents(&input.affected_documents);
             let records = history_records(&repository)?;
 
-            let mut matching = records
+            let matching = records
                 .iter()
                 .filter(|record| record.metadata.intent_hash == input.intent_hash);
-            if let Some(record) = matching.next() {
-                if matching.next().is_some() {
-                    return Err(corrupt("checkpoint intent appears more than once"));
-                }
+            let mut seen = false;
+            for record in matching {
+                seen = true;
                 let same_metadata = record.metadata.category == input.category
                     && record.metadata.affected_documents == affected_documents
                     && record.metadata.name == input.name;
@@ -213,6 +230,8 @@ impl HistoryStore for Git2HistoryStore {
                 if same_metadata && same_resources {
                     return Ok(checkpoint_id(record.oid));
                 }
+            }
+            if seen {
                 return Err(HistoryError::InvalidInput {
                     field: "checkpoint intent",
                     reason: "was already used for a different checkpoint",
@@ -232,9 +251,10 @@ impl HistoryStore for Git2HistoryStore {
             {
                 return Ok(checkpoint_id(current.oid));
             }
-            let sequence = u64::try_from(records.len())
-                .ok()
-                .and_then(|count| count.checked_add(1))
+            let sequence = records
+                .first()
+                .map_or(0, |record| record.metadata.sequence)
+                .checked_add(1)
                 .ok_or_else(|| HistoryError::CorruptHistory {
                     reason: "checkpoint sequence overflowed".into(),
                 })?;
@@ -248,7 +268,7 @@ impl HistoryStore for Git2HistoryStore {
             };
             let message = encode_metadata(&metadata);
             let signature = Signature::new(
-                "ParchMint",
+                self.checkpoint_author(),
                 "history@parchmint.invalid",
                 &Time::new(sequence as i64, 0),
             )
@@ -281,6 +301,90 @@ impl HistoryStore for Git2HistoryStore {
                 });
             }
             Ok(checkpoint_id(oid))
+        })
+    }
+
+    fn checkpoint_combined(
+        &self,
+        input: CheckpointInput,
+        originals: CheckpointOriginals,
+    ) -> Result<CheckpointId, HistoryError> {
+        self.run_serialized("combine checkpoints", |root| {
+            input.validate()?;
+            if input.category != CheckpointCategory::Combined {
+                return Err(invalid_originals("requires the combined category"));
+            }
+            validate_resource_paths(input.resources.keys())?;
+            let repository = open_repository(root)?;
+            let published = find_checkpoint_commit(&repository, originals.published)?;
+            let draft = find_checkpoint_commit(&repository, originals.draft)?;
+            let parents = [published.id(), draft.id()];
+            let affected_documents = canonical_documents(&input.affected_documents);
+            let current = head_oid(&repository)?;
+            let history = history_records(&repository)?;
+            if let Some(record) = history
+                .iter()
+                .find(|record| record.metadata.intent_hash == input.intent_hash)
+            {
+                if record.parents == parents
+                    && record.metadata.category == input.category
+                    && record.metadata.affected_documents == affected_documents
+                    && load_snapshot(&repository, record.tree_id)?.resources == input.resources
+                {
+                    return Ok(checkpoint_id(record.oid));
+                }
+                return Err(invalid_originals(
+                    "intent was already used for a different checkpoint",
+                ));
+            }
+            if parents[0] == parents[1] || !current.is_some_and(|tip| parents.contains(&tip)) {
+                return Err(invalid_originals(
+                    "current History must match one of two distinct originals",
+                ));
+            }
+            repository
+                .merge_base(parents[0], parents[1])
+                .map_err(|error| corrupt_git("find originals' common base", error))?;
+            let ancestry = history_records_from(&repository, parents)?;
+            let sequence = ancestry[0]
+                .metadata
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| corrupt("checkpoint sequence overflowed"))?;
+            let tree_id = build_tree(&repository, &self.root, &input)?;
+            let oid = write_checkpoint(
+                &repository,
+                tree_id,
+                &[&published, &draft],
+                self.checkpoint_author(),
+                &CommitMetadata {
+                    sequence,
+                    intent_hash: input.intent_hash,
+                    category: input.category,
+                    affected_documents,
+                    name: None,
+                    recorded_at_unix_millis: input.recorded_at_unix_millis,
+                },
+            )?;
+            update_main(&repository, current, oid)?;
+            Ok(checkpoint_id(oid))
+        })
+    }
+
+    fn originals(
+        &self,
+        checkpoint: CheckpointId,
+    ) -> Result<Option<CheckpointOriginals>, HistoryError> {
+        self.run_serialized("read originals", |root| {
+            let repository = open_repository(root)?;
+            let record = resolve_checkpoint(&repository, checkpoint)?;
+            Ok(match record.parents.as_slice() {
+                [published, draft] => Some(CheckpointOriginals {
+                    published: checkpoint_id(*published),
+                    draft: checkpoint_id(*draft),
+                }),
+                _ => None,
+            })
         })
     }
 
@@ -910,27 +1014,35 @@ fn build_tree(
                 reason: "do not match the canonical files on disk",
             });
         }
-        let entry = IndexEntry {
-            ctime: IndexTime::new(0, 0),
-            mtime: IndexTime::new(0, 0),
-            dev: 0,
-            ino: 0,
-            mode: 0o100644,
-            uid: 0,
-            gid: 0,
-            file_size: 0,
-            id: Oid::ZERO_SHA1,
-            flags: 0,
-            flags_extended: 0,
-            path: path.as_str().as_bytes().to_vec(),
-        };
-        index
-            .add_frombuffer(&entry, &bytes)
-            .map_err(|error| storage_git("stage checkpoint resource", error))?;
+        stage_blob(&mut index, path, &bytes)?;
     }
     index
         .write_tree()
         .map_err(|error| storage_git("write checkpoint tree", error))
+}
+
+fn stage_blob(
+    index: &mut git2::Index,
+    path: &CanonicalRelativePath,
+    bytes: &[u8],
+) -> Result<(), HistoryError> {
+    let entry = IndexEntry {
+        ctime: IndexTime::new(0, 0),
+        mtime: IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id: Oid::ZERO_SHA1,
+        flags: 0,
+        flags_extended: 0,
+        path: path.as_str().as_bytes().to_vec(),
+    };
+    index
+        .add_frombuffer(&entry, bytes)
+        .map_err(|error| storage_git("stage checkpoint resource", error))
 }
 
 fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
@@ -965,6 +1077,7 @@ struct CommitMetadata {
 struct HistoryRecord {
     oid: Oid,
     tree_id: Oid,
+    parents: Vec<Oid>,
     metadata: CommitMetadata,
 }
 
@@ -982,32 +1095,58 @@ impl HistoryRecord {
 }
 
 fn history_records(repository: &Repository) -> Result<Vec<HistoryRecord>, HistoryError> {
-    let mut records = Vec::new();
-    let mut next = head_oid(repository)?;
-    let mut visited = BTreeSet::new();
-    while let Some(oid) = next {
-        if !visited.insert(oid) {
-            return Err(corrupt("History commit chain contains a cycle"));
+    history_records_from(repository, head_oid(repository)?)
+}
+
+fn history_records_from(
+    repository: &Repository,
+    tips: impl IntoIterator<Item = Oid>,
+) -> Result<Vec<HistoryRecord>, HistoryError> {
+    let mut pending: Vec<_> = tips.into_iter().collect();
+    let mut records = BTreeMap::new();
+    while let Some(oid) = pending.pop() {
+        if records.contains_key(&oid) {
+            continue;
         }
         let commit = repository
             .find_commit(oid)
             .map_err(|error| corrupt_git("load History commit", error))?;
-        let metadata = decode_metadata(commit.message_bytes())?;
-        next = parent_oid(&commit)?;
-        records.push(HistoryRecord {
-            oid,
-            tree_id: commit.tree_id(),
-            metadata,
-        });
+        let record = history_record(&commit)?;
+        pending.extend(record.parents.iter().copied());
+        records.insert(oid, record);
     }
-    for (index, record) in records.iter().enumerate() {
-        let expected = u64::try_from(records.len() - index)
-            .map_err(|_| corrupt("History checkpoint count cannot be represented as a sequence"))?;
-        if record.metadata.sequence != expected {
+    for record in records.values() {
+        let depth = record
+            .parents
+            .iter()
+            .map(|parent| records[parent].metadata.sequence)
+            .max()
+            .unwrap_or(0);
+        if depth.checked_add(1) != Some(record.metadata.sequence) {
             return Err(corrupt("History checkpoint sequence is not contiguous"));
         }
     }
+    let mut records: Vec<_> = records.into_values().collect();
+    records
+        .sort_unstable_by_key(|record| (std::cmp::Reverse(record.metadata.sequence), record.oid));
     Ok(records)
+}
+
+fn history_record(commit: &Commit<'_>) -> Result<HistoryRecord, HistoryError> {
+    let metadata = decode_metadata(commit.message_bytes())?;
+    let parents: Vec<_> = commit.parent_ids().collect();
+    if parents.len() > 2
+        || (parents.len() == 2) != (metadata.category == CheckpointCategory::Combined)
+        || matches!(parents.as_slice(), [first, second] if first == second)
+    {
+        return Err(corrupt("History checkpoint has invalid parents"));
+    }
+    Ok(HistoryRecord {
+        oid: commit.id(),
+        tree_id: commit.tree_id(),
+        parents,
+        metadata,
+    })
 }
 
 fn head_oid(repository: &Repository) -> Result<Option<Oid>, HistoryError> {
@@ -1021,15 +1160,65 @@ fn head_oid(repository: &Repository) -> Result<Option<Oid>, HistoryError> {
     }
 }
 
-fn parent_oid(commit: &Commit<'_>) -> Result<Option<Oid>, HistoryError> {
-    match commit.parent_count() {
-        0 => Ok(None),
-        1 => commit
-            .parent_id(0)
-            .map(Some)
-            .map_err(|error| corrupt_git("read History parent", error)),
-        _ => Err(corrupt("History contains a merge commit")),
+fn invalid_originals(reason: &'static str) -> HistoryError {
+    HistoryError::InvalidInput {
+        field: "combined checkpoint",
+        reason,
     }
+}
+
+fn write_checkpoint(
+    repository: &Repository,
+    tree_id: Oid,
+    parents: &[&Commit<'_>],
+    author: &str,
+    metadata: &CommitMetadata,
+) -> Result<Oid, HistoryError> {
+    let signature = Signature::new(
+        author,
+        "history@parchmint.invalid",
+        &Time::new(metadata.sequence as i64, 0),
+    )
+    .map_err(|error| storage_git("create checkpoint signature", error))?;
+    let tree = repository
+        .find_tree(tree_id)
+        .map_err(|error| corrupt_git("load checkpoint tree", error))?;
+    repository
+        .commit(
+            None,
+            &signature,
+            &signature,
+            &encode_metadata(metadata),
+            &tree,
+            parents,
+        )
+        .map_err(|error| storage_git("write checkpoint", error))
+}
+
+fn valid_device_alias(alias: &str) -> bool {
+    alias
+        .strip_prefix("Device ")
+        .is_some_and(|key| key.len() == 8 && key.bytes().all(is_lower_hex))
+}
+
+fn update_main(
+    repository: &Repository,
+    expected: Option<Oid>,
+    incoming: Oid,
+) -> Result<(), HistoryError> {
+    let updated = match expected {
+        Some(expected) => repository.reference_matching(
+            MAIN_REF,
+            incoming,
+            true,
+            expected,
+            "ParchMint checkpoint",
+        ),
+        None => repository.reference(MAIN_REF, incoming, false, "ParchMint checkpoint"),
+    };
+    updated
+        .map(|_| ())
+        .map_err(|error| storage_git("advance checkpoint", error))
 }
 
 fn encode_metadata(metadata: &CommitMetadata) -> String {
@@ -1131,6 +1320,7 @@ fn encode_category(category: CheckpointCategory) -> &'static str {
         CheckpointCategory::StructuralChange => "structural-change",
         CheckpointCategory::NamedSnapshot => "named-snapshot",
         CheckpointCategory::Restoration => "restoration",
+        CheckpointCategory::Combined => "combined",
     }
 }
 
@@ -1141,6 +1331,7 @@ fn decode_category(category: &str) -> Result<CheckpointCategory, HistoryError> {
         "structural-change" => Ok(CheckpointCategory::StructuralChange),
         "named-snapshot" => Ok(CheckpointCategory::NamedSnapshot),
         "restoration" => Ok(CheckpointCategory::Restoration),
+        "combined" => Ok(CheckpointCategory::Combined),
         _ => Err(corrupt("checkpoint category is invalid")),
     }
 }
@@ -1168,58 +1359,58 @@ fn list_history(
         .as_ref()
         .map(|cursor| parse_cursor(cursor, &history_id, &filter_token))
         .transpose()?;
-    let mut anchor_found = anchor.is_none();
-    let mut next = head_oid(repository)?;
-    let mut visited = BTreeSet::new();
-    let mut matches = Vec::new();
-    while let Some(oid) = next {
-        if !visited.insert(oid) {
-            return Err(corrupt("History commit chain contains a cycle"));
+    // Track only the current frontier. Checkpoint sequence is monotone on
+    // each branch, so either parent can be visited without sorting the DAG.
+    let mut frontier = BTreeMap::new();
+    let mut enqueued = BTreeSet::new();
+    let mut enqueue = |oid, frontier: &mut BTreeMap<_, _>| -> Result<(), HistoryError> {
+        if enqueued.insert(oid) {
+            let commit = repository
+                .find_commit(oid)
+                .map_err(|error| corrupt_git("load listed checkpoint", error))?;
+            let record = history_record(&commit)?;
+            frontier.insert((std::cmp::Reverse(record.metadata.sequence), oid), record);
         }
-        let commit = repository
-            .find_commit(oid)
-            .map_err(|error| corrupt_git("load listed checkpoint", error))?;
-        let metadata = decode_metadata(commit.message_bytes())?;
-        let belongs_to_filter = query.affected_document.is_none_or(|document| {
-            metadata.category == CheckpointCategory::NamedSnapshot
-                || metadata.affected_documents.contains(&document)
-        });
-        next = parent_oid(&commit)?;
-        if !anchor_found {
-            if Some(oid) == anchor {
-                if !belongs_to_filter {
-                    return Err(HistoryError::InvalidCursor);
-                }
-                anchor_found = true;
-            }
+        Ok(())
+    };
+    if let Some(head) = head_oid(repository)? {
+        enqueue(head, &mut frontier)?;
+    }
+    let belongs_to_filter = |record: &HistoryRecord| {
+        query.affected_document.is_none_or(|document| {
+            record.metadata.category == CheckpointCategory::NamedSnapshot
+                || record.metadata.affected_documents.contains(&document)
+        })
+    };
+    let mut reached_anchor = anchor.is_none();
+    let mut matches = Vec::new();
+    while let Some((_, record)) = frontier.pop_first() {
+        for parent in record.parents.iter().copied() {
+            enqueue(parent, &mut frontier)?;
+        }
+        if !belongs_to_filter(&record) {
             continue;
         }
-        if belongs_to_filter {
-            // Older releases recorded bookkeeping-only revisions. Keep those
-            // objects addressable for restores and tombstones, but omit them
-            // from the timeline just as we omit new empty ordinary saves.
-            if !matches!(metadata.category, CheckpointCategory::NamedSnapshot)
-                && let Some(parent) = next
-            {
-                let parent = repository
-                    .find_commit(parent)
-                    .map_err(|error| corrupt_git("load checkpoint parent", error))?;
-                if trees_have_same_authored_content(repository, parent.tree_id(), commit.tree_id())?
-                {
-                    continue;
-                }
-            }
-            matches.push(HistoryRecord {
-                oid,
-                tree_id: commit.tree_id(),
-                metadata,
-            });
-            if matches.len() > query.limit {
-                break;
+        if !reached_anchor {
+            reached_anchor = Some(record.oid) == anchor;
+            continue;
+        }
+        if record.metadata.category != CheckpointCategory::NamedSnapshot
+            && let [parent] = record.parents.as_slice()
+        {
+            let parent = repository
+                .find_commit(*parent)
+                .map_err(|error| corrupt_git("load checkpoint parent", error))?;
+            if trees_have_same_authored_content(repository, parent.tree_id(), record.tree_id)? {
+                continue;
             }
         }
+        matches.push(record);
+        if matches.len() > query.limit {
+            break;
+        }
     }
-    if !anchor_found {
+    if !reached_anchor {
         return Err(HistoryError::InvalidCursor);
     }
     let has_more = matches.len() > query.limit;
@@ -1273,10 +1464,7 @@ fn resolve_checkpoint(
     // chain every time an author selects one entry in the timeline. Git
     // rejects an ambiguous prefix; the 128-bit prefix also makes that
     // exceptionally unlikely in a local project repository.
-    let prefix = encode_hex(checkpoint.as_bytes());
-    let commit = repository
-        .find_commit_by_prefix(&prefix)
-        .map_err(|error| corrupt_git("resolve selected checkpoint", error))?;
+    let commit = find_checkpoint_commit(repository, checkpoint)?;
     let head = head_oid(repository)?.ok_or(HistoryError::UnknownCheckpoint { checkpoint })?;
     if commit.id() != head
         && !repository
@@ -1285,12 +1473,20 @@ fn resolve_checkpoint(
     {
         return Err(HistoryError::UnknownCheckpoint { checkpoint });
     }
-    let metadata = decode_metadata(commit.message_bytes())?;
-    Ok(HistoryRecord {
-        oid: commit.id(),
-        tree_id: commit.tree_id(),
-        metadata,
-    })
+    history_record(&commit)
+}
+
+fn find_checkpoint_commit(
+    repository: &Repository,
+    checkpoint: CheckpointId,
+) -> Result<Commit<'_>, HistoryError> {
+    let prefix = encode_hex(checkpoint.as_bytes());
+    repository
+        .find_commit_by_prefix(&prefix)
+        .map_err(|error| match error.code() {
+            ErrorCode::NotFound => HistoryError::UnknownCheckpoint { checkpoint },
+            _ => corrupt_git("resolve selected checkpoint", error),
+        })
 }
 
 struct SnapshotData {
@@ -1388,22 +1584,27 @@ fn snapshot_resource_paths(
 }
 
 fn load_snapshot(repository: &Repository, tree_id: Oid) -> Result<SnapshotData, HistoryError> {
-    let mut resources = BTreeMap::new();
+    let bytes = load_snapshot_bytes(repository, tree_id)?;
+    let resources = bytes
+        .iter()
+        .map(|(path, bytes)| (path.clone(), ContentHash::of_bytes(bytes)))
+        .collect();
+    Ok(SnapshotData { resources, bytes })
+}
+
+fn load_snapshot_bytes(
+    repository: &Repository,
+    tree_id: Oid,
+) -> Result<BTreeMap<CanonicalRelativePath, Vec<u8>>, HistoryError> {
     let mut bytes_by_path = BTreeMap::new();
     for (path, blob_id) in snapshot_tree_entries(repository, tree_id)? {
         validate_original_blob_size(repository, blob_id, &path)?;
         let blob = repository
             .find_blob(blob_id)
             .map_err(|error| corrupt_git("load checkpoint resource", error))?;
-        let bytes = blob.content().to_vec();
-        let hash = ContentHash::of_bytes(&bytes);
-        resources.insert(path.clone(), hash);
-        bytes_by_path.insert(path, bytes);
+        bytes_by_path.insert(path, blob.content().to_vec());
     }
-    Ok(SnapshotData {
-        resources,
-        bytes: bytes_by_path,
-    })
+    Ok(bytes_by_path)
 }
 
 fn validate_original_blob_size(

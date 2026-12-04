@@ -323,14 +323,29 @@ struct SurfaceState {
     last_scroll_step: Option<Instant>,
 }
 
-#[derive(Default)]
 struct SurfaceDrawingCache {
     theme: Option<EditorSurfaceTheme>,
     background: canvas::Cache,
+    line_group: canvas::Group,
     scalars: Arc<[EditorScalarGeometry]>,
     lines: Vec<(Range<usize>, canvas::Cache)>,
     #[cfg(test)]
     repaint_counts: Vec<u64>,
+}
+
+impl Default for SurfaceDrawingCache {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            background: canvas::Cache::new(),
+            // Keep independent line invalidation while sharing the GPU glyph atlas.
+            line_group: canvas::Group::unique(),
+            scalars: Arc::default(),
+            lines: Vec::new(),
+            #[cfg(test)]
+            repaint_counts: Vec::new(),
+        }
+    }
 }
 
 impl SurfaceDrawingCache {
@@ -367,7 +382,8 @@ impl SurfaceDrawingCache {
                     .count();
             let index = geometry.len();
             if index == self.lines.len() {
-                self.lines.push((0..0, canvas::Cache::new()));
+                self.lines
+                    .push((0..0, canvas::Cache::with_group(self.line_group)));
                 #[cfg(test)]
                 self.repaint_counts.push(0);
             }
@@ -402,15 +418,16 @@ impl SurfaceDrawingCache {
 }
 
 fn same_paint(previous: &[EditorScalarGeometry], current: &[EditorScalarGeometry]) -> bool {
-    previous.len() == current.len()
-        && previous.iter().zip(current).all(|(old, new)| {
-            // Inserting in an earlier paragraph shifts document positions without
-            // changing these pixels. Hit testing still uses the current geometry.
-            EditorScalarGeometry {
-                position: new.position,
-                ..*old
-            } == *new
-        })
+    std::ptr::eq(previous, current)
+        || (previous.len() == current.len()
+            && previous.iter().zip(current).all(|(old, new)| {
+                // Inserting in an earlier paragraph shifts document positions without
+                // changing these pixels. Hit testing still uses the current geometry.
+                EditorScalarGeometry {
+                    position: new.position,
+                    ..*old
+                } == *new
+            }))
 }
 
 #[derive(Clone, Copy)]
@@ -807,7 +824,6 @@ impl canvas::Program<MountedEditorMessage> for EditorSurface {
             self.paint_background,
         );
         let mut frame = Frame::new(renderer, bounds.size());
-        let overlay = Frame::new(renderer, bounds.size());
 
         frame.with_clip(canvas_clip_bounds(bounds), |frame| {
             let range = content.geometry.document_range();
@@ -916,11 +932,10 @@ impl canvas::Program<MountedEditorMessage> for EditorSurface {
             }
         });
 
-        let mut geometry = Vec::with_capacity(text.len() + 3);
+        let mut geometry = Vec::with_capacity(text.len() + 2);
         geometry.extend(background);
         geometry.push(frame.into_geometry());
         geometry.extend(text);
-        geometry.push(overlay.into_geometry());
         geometry
     }
 

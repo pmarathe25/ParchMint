@@ -6,7 +6,12 @@
 
 pub use parchmint_domain::MAX_RESEARCH_ORIGINAL_BYTES;
 mod continuity_format;
+mod project_merge;
 use parchmint_domain::encode_stable_id as stable_id_text;
+pub use project_merge::{
+    MergeChapterPreview, MergeConflict, MergeConflictKey, MergeError, MergeSelection,
+    ProjectMergePlan,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,

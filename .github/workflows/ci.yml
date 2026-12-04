@@ -158,6 +158,26 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.MACOS_APP_PASSWORD }}
           TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
         run: python packaging/macos_signing.py
+      - name: Configure Windows distribution signing
+        if: matrix.platform == 'windows' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if (!$env:CERTIFICATE -or !$env:CERTIFICATE_PASSWORD) { throw 'Windows release signing credentials are required' }
+          $pfx = Join-Path $env:RUNNER_TEMP 'parchmint-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERTIFICATE))
+            $password = ConvertTo-SecureString $env:CERTIFICATE_PASSWORD -AsPlainText -Force
+            $certificate = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            if (@($certificate).Count -ne 1 -or !$certificate.HasPrivateKey) { throw 'Expected one signing certificate with a private key' }
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            if (!$signtool) { throw 'Windows SDK signtool.exe not found' }
+            "PARCHMINT_WINDOWS_SIGNING_THUMBPRINT=$($certificate.Thumbprint)" >> $env:GITHUB_ENV
+            "PARCHMINT_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+            "PARCHMINT_REQUIRE_WINDOWS_SIGNING=1" >> $env:GITHUB_ENV
+          } finally { Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue }
       - name: Create native package
         run: python packaging/package.py --binary "target/${{ matrix.target }}/release/parchmint${{ matrix.suffix }}" --platform "${{ matrix.platform }}" --output release
       - name: Verify Linux installation
@@ -200,6 +220,13 @@ jobs:
       - name: Remove temporary macOS signing keychain
         if: always() && matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v')
         run: security delete-keychain "$RUNNER_TEMP/parchmint-signing.keychain-db" || true
+      - name: Remove Windows signing certificate
+        if: always() && matrix.platform == 'windows' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          if ($env:PARCHMINT_WINDOWS_SIGNING_THUMBPRINT) {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:PARCHMINT_WINDOWS_SIGNING_THUMBPRINT" -Force
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: ParchMint-${{ matrix.target }}
@@ -265,3 +292,50 @@ jobs:
             --title "ParchMint ${RELEASE_TAG#v}" \
             --generate-notes \
             --notes "Download the installer for your operating system below. See the [installation guide](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/install.md)."
+
+  apt_repository:
+    name: Publish signed APT repository
+    needs: publish
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the published Linux package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$latest" != "$RELEASE_TAG" ]; then
+            echo "Refusing to replace APT repository: $RELEASE_TAG is not the latest release ($latest)." >&2
+            exit 1
+          fi
+          mkdir -p release
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir release \
+            --pattern '*-linux-x86_64.deb' --pattern '*-linux-x86_64.deb.sha256'
+          (cd release && sha256sum --check ./*.sha256)
+      - name: Build and verify signed APT repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_PASSPHRASE: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+          APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apt-utils
+          bash packaging/build_apt_repository.sh release site
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - name: Deploy APT repository
+        id: deployment
+        uses: actions/deploy-pages@v4

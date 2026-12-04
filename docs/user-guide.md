@@ -179,14 +179,31 @@ and asks you to select its text again.
 
 Open the sidebar with the status-bar notes button and choose **Assistant** or
 **Notes**. In **Settings → AI assistant**, choose OpenAI, Anthropic, or an
-OpenAI-compatible endpoint and save your own API key. Select a model in the
-assistant panel, or enter its ID in Settings if the provider cannot list models.
-For a restricted OpenAI key, allow List models Read, Model capabilities Request,
-and Responses API Write. Each provider requires its own account and key;
-OpenAI credits do not pay for other providers. Keys are
-kept in the operating system's credential store, or in memory for the current
-session if you choose that option. A compatible local endpoint can be used
-without a key. Different providers and models support different capabilities.
+OpenAI-compatible endpoint and save your own API key. Settings indicates when an
+API key is already saved; leave the key field blank to keep it. Keys are kept in
+the operating system's credential store, or in memory for the current session if
+you choose that option. A compatible local endpoint can be used without a key.
+Each provider requires its own account and key; OpenAI credits do not pay for
+other providers. For a restricted OpenAI key, allow List models Read, Model
+capabilities Request, and Responses API Write.
+
+Choose a default model with the same searchable picker in Settings or the
+assistant panel. The picker shows conversation models and keeps the current
+selection visible. Selecting a model in the panel saves it immediately. The
+panel always shows the saved model; Settings model choices take effect when you
+save Settings. Model lists are cached for five minutes per connection while the
+window is open. Existing choices remain usable during refresh; **Refresh models**
+retries discovery explicitly. Provider, endpoint, and account changes use separate
+catalogs. If discovery is unavailable, check the connection and refresh; the
+current model remains visible.
+Different providers and models support different capabilities.
+
+Expand **System prompt** in AI Settings to view and edit the complete prompt for
+**Ask** or **Research**. Each mode has its own prompt, shared across projects.
+**Restore default** restores the selected mode's full shipped prompt. Edits and
+restores take effect after **Save**. Prompts can contain up to 32 KiB of text;
+larger drafts show an error and remain available to shorten.
+
 Alternatively, **Continue with ChatGPT** connects an eligible ChatGPT plan.
 Plan usage and API credits are separate billing paths; connecting a plan does not
 spend an API key's credits. Settings lets you select a saved ChatGPT account,
@@ -195,121 +212,164 @@ to ChatGPT usage settings. If a plan or app limit is reached, review usage there
 and choose **Try again** before sending a new request. ParchMint does not replay
 the interrupted request or switch billing paths automatically. Only one ParchMint
 process at a time can use ChatGPT sign-in; close the other instance if prompted.
-Use the mode selector for **Ask**, **Check**, or **Research**. You can change
-the kind of request within a conversation. Use the conversation selector to
-return to an earlier conversation, **+** to start another, and **⋯** to rename
-or delete it. Drafts,
-context restrictions, and pending requests stay with their conversation. A new
-conversation inherits the current context restrictions; its history starts empty.
+
+Choose **Ask** or **Research** in the composer footer beside the model selector.
+You can change the mode within a conversation. Open **Conversations** with the
+speech-bubbles button to see the full conversation list, including message previews and
+running requests. Search matches conversation titles and their previews. Select
+a row to reopen that chat, or start a new conversation. Use a row's **⋯** menu or
+right-click it to rename or delete that conversation; deleting asks for
+confirmation. Managing another row keeps your active chat and draft in place.
+
+New chats receive a short title from their first question; the first answer can
+refine it. Titles are created locally without another AI request. A name you set
+yourself is kept. Drafts, context restrictions, and pending requests stay with
+their conversation. A new conversation inherits the current context
+restrictions; its history starts empty.
+Starting a new chat reuses an unnamed, empty conversation. A manually named chat,
+unsent draft, interrupted request, or pending note is kept as a separate chat.
+Press **Enter** to send and **Shift+Enter** to add a line. While a request is
+running, you can draft the next question or use **Stop** to cancel the current
+request. Answers display Markdown formatting, including headings, emphasis,
+lists, and code. Drag across an answer to select text, then copy with the normal
+Copy shortcut. Links are underlined and use the accent color.
+Long chats initially display the latest 20 replies. Scroll toward the beginning
+to reveal earlier replies in batches, or use **Load earlier**. This changes what
+is displayed; it does not remove saved messages or change the history sent with
+your next question.
+When you scroll up, a down-arrow button returns to the latest turn. New responses
+keep your reading position; sending a new question returns to the latest turn.
+At the start of the composer, **Up** recalls earlier prompts from this chat.
+At the end of a recalled prompt, **Down** moves forward; moving past the newest
+prompt restores your unfinished draft. Editing a recalled prompt starts a new
+draft. Arrow keys otherwise move through text normally, and reference suggestions
+take priority while open.
+
+Highlight an editor passage and choose **Attach selection to assistant** in its
+floating toolbar. A removable reference chip holds that captured passage without
+inserting it into your question. Changing the editor selection does not change
+the attachment. Edits elsewhere can move the passage without invalidating it.
+If the attached text itself changes, or its original editor session closes,
+reattach the passage before sending.
+
+Type **@** to find a document or group by name. Use the arrow keys to choose a
+match, **Enter** or **Tab** to attach it, and **Escape** to dismiss the suggestions.
+Attached references appear as removable chips above the question and prioritize
+that material within the context limit. Groups include their documents.
+Right-click a reference for **Remove reference** or **Exclude reference**. In
+Ask, **Only this reference** restricts project context to that
+document or group. Excluded references and existing context restrictions remain
+visible as chips and can be removed. Exclusions apply to documents and their
+notes and take precedence over attached references.
+
+**Ask** is read-only: it answers questions about your writing, helps brainstorm,
+and discusses continuity without changing documents, notes, or project structure.
+Ask for a continuity review in the same conversation. It can offer a link to open
+a referenced document. Ask selects relevant Manuscript, Lore, and Research
+passages, including current open-editor text. Retrieval uses text matches, so it
+can miss relevant material that uses different words. It can follow a small
+number of names from relevant identity statements; these are search hints, not
+established canon. When space permits, immediately adjacent authored paragraphs
+are also included. Those paragraphs can describe different events.
+
+Notes attached to documents included in the context are read automatically,
+including the open document's notes when it supplies context. There is no
+separate notes permission step.
+Notes respect the same scope and exclusions. A request can include up to 16
+note messages, each limited to 1,200 characters; notes and other excerpts share
+a 64 KiB context limit. ParchMint indicates when material is omitted.
+
+Ask and Research continue the same conversation, including earlier answers,
+references, and document notes sent to the same provider connection. Each request
+keeps up to 40 recent question-and-answer pairs within 96 KiB, with bounded
+excerpts from earlier references. ParchMint reports when history is shortened.
+Historical excerpts may describe older revisions; only the current request's
+sources can supply new project citations or document actions.
+
+Context restrictions also apply to history. ParchMint omits any earlier turn
+that depends on an excluded or out-of-scope document, including dependencies
+inherited from earlier answers. Older saved turns with unknown document
+provenance are omitted while restrictions apply. Notes-derived answers remain
+available when their documents are allowed.
+
+Unchanged instructions and earlier exchanges form a stable request prefix,
+which providers may cache automatically. ParchMint does not request extended
+cache retention or server-side conversation storage.
+
+**Context** reveals the excerpts sent with an answer, including passages the
+model did not cite. Source links open the cited document and, for newly retrieved
+authored passages, select the matching text when its revision is still current.
+Older citations and extracted original sources open the associated document.
+Changed evidence is marked and cannot be navigated as if it still matched.
+After following a source, **Back to writing** returns to the original tab and,
+when its editor session and revision still match, restores its selection and
+scroll position. If the writing changed, ParchMint opens the current text without
+applying the old position.
+
+**Research** drafts and organizes research material, synthesizes attached project
+references, and searches the web when external facts are needed. Web search is
+optional; generated material without external sources is labeled accordingly.
+Without new references or an existing context restriction, it sends your query
+and eligible conversation history without reading additional project excerpts.
+Explicit references and selection attachments supply project passages and their
+notes. Selection attachments preserve the conversation and other references;
+legacy selection-only requests omit history and limit the current evidence.
+You can develop ideas across Ask and Research, then ask Research to synthesize
+the discussion into notes. **Draft notes** requests a complete note from the
+conversation when the composer is empty. **Save note…** on any answer opens an
+editable note review inside the chat: set its title, destination, and Markdown
+body, then choose **Save**. The saved document uses ParchMint's supported editor
+formatting, with source links when supplied. Generated notes do not append the
+prompt or a boilerplate footer. Cancel the current note review before starting
+another import.
+Research can save notes, source links, and original
+sources only in Research; it cannot change Manuscript or Lore. Review the answer
+and any sources before saving to a Research group.
+
+To revise an existing Research document, attach it and explicitly ask for an
+edit. Supported providers can propose a replacement for a plain-text passage,
+shown as **Original** and **Proposed**. Open the linked document, then choose
+**Apply to Research** to accept it, or **Discard** to leave the document unchanged.
+Applying requires the original text and revision to still match and creates one undoable
+edit. Proposals are limited to 1,200 characters and cannot replace formatted
+passages, original source attachments, or notes. If the document changed, ask
+again for a fresh proposal.
+
 OpenAI Ask and Research and Anthropic Ask can show text while it is generated.
 For compatible endpoints, enable **Stream responses** if the provider supports
 it. Citations and Research save actions become available after the response
-finishes. Anthropic Research shows completed responses.
-Press Enter to add a line to a question, and Ctrl+Enter (⌘+Enter on macOS) to
-send it. While a request is running, you can draft the next question or use
-**Stop** to cancel the current request.
+finishes. Anthropic Research shows completed responses; a paused search can make
+up to two additional requests to finish, each of which may incur provider charges.
 
-**Ask** selects relevant Manuscript, Lore, and Research passages, including
-current open-editor text. Retrieval uses text matches, so it can miss relevant
-material that uses different words. It can also follow a small number of names
-from relevant identity statements; these are search hints, not established canon.
-When space permits, the assistant also receives immediately adjacent authored
-paragraphs. Those paragraphs can provide context but may describe different events.
-In Ask or Check, open **Project context**
-and select a document or group in Explorer to pin or exclude it. Pinned material
-is prioritized within the context limit; exclusions also apply to notes and take
-precedence over pins. In **Scope**, choose the selected item to restrict Ask to
-that document or group. For Check it restricts comparison evidence; the check
-target is also included. **Editor selection** captures the selected text at send time;
-Check also includes its target in that mode. Select up to 32 KiB of text before
-sending. To read notes, choose a document or project scope instead. Pins outside
-the limit have no effect, and a check cannot include an
-excluded target. While context is limited or an exclusion is set, earlier
-conversation turns are not sent to the provider, so they cannot reintroduce
-material outside that boundary. Context choices are retained with the
-conversation and can be removed in the same control. Ask "Read my notes" for the
-current document, or "Read notes across the project" to include notes from other
-documents. From Notes, **Ask with open document notes** prepares a question with
-permission to read the open document's notes; it does not send the question for
-you. Requests with ambiguous restrictions are retained for clarification.
-For other questions, enter the question, open **Project context**, and select
-**Current** or **Project** under **Notes · this question**. The selection
-applies to one request and respects context limits and exclusions. Editing the
-question, changing its context, or changing project structure clears or
-invalidates that selection. Selection-only context cannot include notes;
-**By request** restores the default behavior.
-After a colon, use a short question such as "what do they say about Marin?" or
-the scope "across the project"; other forms need clarification. A request can
-include up to 16 note messages, each limited to 1,200 characters;
-notes and other excerpts also share a 64 KiB context limit. ParchMint indicates
-when material is omitted, and tells the assistant its answer is not exhaustive.
-To create a note, select a passage and ask, for example, "Add a note here:
-check the tide". Note-derived answers are not sent as conversation history; ask
-to read notes again when a follow-up needs them. If the document
-changes before a requested note is created, the proposed note remains visible
-for review. Conversations, drafts, proposed notes, and Research import previews
-are stored in `.parchmint/assistant/conversations.json` inside the project. They
-may contain plain-text excerpts, so include this file when copying or backing up a
-project and protect it like the manuscript. Project History does not include it.
-Existing application-data conversations are migrated on first opening the project;
-the old copy is retained for recovery. An
-interrupted request is shown when you reopen the project and is not sent again
-automatically. Deleting a conversation removes its saved conversation, draft,
-and proposed notes. **Check** reviews the
-selected document or group against related project passages; it is not an
-exhaustive continuity guarantee. When the provider returns verifiable findings,
-expand a finding to inspect both quoted passages and open their sources. A
-provider response that cannot be validated remains visible as an unstructured
-check. Mark a finding **Intentional**, **Dismiss**, or **Resolved** to record
-your decision in the project. Decisions participate in project Undo and Redo.
-Changed evidence requires another check; matching a later finding to a decision
-is conservative and may require reviewing it again. Saving the first decision
-upgrades the project format, so older ParchMint versions cannot open it.
-For an open, unformatted paragraph in the checked material, **Propose edit**
-requests a replacement and shows it beside the original. **Apply** changes only
-that passage and can be undone as one editor change; **Discard** leaves it alone.
-The proposal is available only for the current editor session and is discarded
-when the project closes. A changed source or context requires a new check.
-**Context** reveals the excerpts
-sent with an answer or check, including passages the model did not cite. Source
-links open the cited document and, for newly retrieved authored passages, select
-the matching text when its revision is still current. Older citations and
-extracted original sources open the associated document. Changed evidence is
-marked and cannot be navigated as if it still matched. After following a source,
-**Back to writing** returns to the original tab and, when its editor session and
-revision still match, restores its selection and scroll position. If the writing
-changed in the meantime, ParchMint opens the current text without applying the
-old position.
+An original downloads an unchanged public HTTPS PDF or text source up to 64 MiB
+and stores it in the project. The assistant can search UTF-8 plain text, Markdown,
+HTML, or XHTML originals up to 8 MiB within extraction work limits. HTML is
+extracted as text without executing scripts or rendering styles; inspect the
+original when a detail matters. Non-ASCII HTML requires a UTF-8 declaration or
+byte-order mark. Conflicting or unsupported encodings and XHTML that requires
+DTD-defined entities cannot be extracted. PDF originals are saved but not yet
+searchable. The assistant reports when an original cannot be searched. Select its
+Research document and use **Save original** in the Research panel to save a copy
+elsewhere. Source-link saves retain links and the access date without copying the
+source. If web search is unavailable, you can enter a source link manually. If an
+import was interrupted, check Research before continuing; changing the recovered
+preview starts a new import.
 
-**Research** sends your query to a web-enabled provider without project
-excerpts or previous conversation turns. Research turns are not sent as history
-in later project questions; include the relevant text or save a source to Research
-when a later question needs it. Review the answer and its sources before saving a summary, source links,
-or one original source to a Research group. A paused Anthropic search can make up
-to two additional requests to finish; each request may incur provider charges.
-An original downloads an unchanged public HTTPS PDF or text source up to
-64 MiB and stores it in the project. The assistant can search its UTF-8 plain
-text, Markdown, HTML, or XHTML content
-when the original is at most 8 MiB and its markup is within the extraction work limits.
-HTML is extracted as text without executing scripts or rendering styles, so it
-may differ from the page as displayed; inspect the original when a detail matters.
-For non-ASCII HTML, a UTF-8 declaration or byte-order mark is required; older
-saved sources may not retain their original HTTP charset. Conflicting or
-unsupported encodings and XHTML that requires DTD-defined entities cannot be
-extracted. PDF originals are saved but not yet searchable. The assistant reports
-when an original cannot be searched. Select its Research document and use
-**Save original** in the Research panel to save a copy elsewhere. Source-link
-saves retain links and access date without copying the source. If web search is
-unavailable, you can enter a source link manually. If an import was interrupted,
-check Research before continuing; changing the recovered preview starts a new
-import.
+Conversations, drafts, and Research import previews are stored in
+`.parchmint/assistant/conversations.json` inside the project. They may contain
+plain-text excerpts, so include this file when copying or backing up a project
+and protect it like the manuscript. Project History does not include it. Existing
+application-data conversations are migrated on first opening the project; the
+old copy is retained for recovery. An interrupted request is shown when you
+reopen the project and is not sent again automatically. Deleting a conversation
+removes its saved conversation and draft.
 
 For the supported priced OpenAI model, ParchMint estimates its own usage and
 reserves an amount before sending a request. Configure the local limit, warning,
 and UTC reset day under **Usage settings**. This estimate is not your account
-balance and does not include spending by other app instances, apps, or devices. Other models may
-have no available estimate or local dollar limit. Stopping a request cannot
-guarantee the provider will not charge for work already submitted.
+balance and does not include spending by other app instances, apps, or devices.
+Other models may have no available estimate or local dollar limit. Stopping a
+request cannot guarantee the provider will not charge for work already submitted.
 
 ## Search and replace
 
@@ -398,6 +458,47 @@ Choose **Export** from the application menu, select an output HTML file, review 
 numbering options, then select **Export**. The result is one self-contained HTML
 file containing the whole Manuscript. Lore, Research, Synopsis, metadata, and notes
 are excluded. Use **Open** or **Reveal** after completion to inspect the file.
+
+## Sync a project with GitHub
+
+Open the project title menu and choose **Connect GitHub**. On a new computer,
+sign in through your browser using the code shown in ParchMint. Once signed
+in, select an empty private repository and choose **Connect repository**.
+Use one repository per project.
+
+If the list is empty, choose **Grant access…** or **New private repository…**.
+If other repositories are already listed, open **Options** to find these actions.
+Choose **Repository access** to give ParchMint access to an existing private
+repository on GitHub, then refresh the list. Choose **New private repository…**
+to create one when your account permits it.
+
+Sync backs up saved History checkpoints, including the outline, manuscript,
+lore, research originals, notes, project dictionary, styles, export settings,
+recently deleted items, and milestones. Settings, credentials, window layout,
+caches, unsaved recovery records, and assistant conversations and drafts stay
+on your device. Reviews use a generated device label and the checkpoint ID.
+
+Wait for **Synced** before switching computers. On the second computer choose
+**Open from GitHub**, select the same repository, and choose a destination
+folder. **Saved on this device** means your work is available locally. ParchMint
+can save and recover writing while offline and retries pending transfers when
+connected. **Sync now** checks immediately. If you close with sync pending,
+another computer may still see an older version. **Disconnect GitHub** stops
+transfers and keeps both your local project and the repository.
+
+If both computers change the project independently, ParchMint combines changes
+that fit together. When choices are needed, open **Review changes** to compare
+the saved drafts with their common base. Choose a version for each change, or
+edit a combined chapter when the option is available. **Decide later** saves
+your choices and lets you keep writing. **Both drafts backed up** means ParchMint
+confirmed both exact drafts on GitHub.
+
+You can recover a pending draft through **Open from GitHub**. Select the
+repository, expand **Recover a draft**, and open the checkpoint as a separate
+copy. Once the drafts are combined,
+select the combined entry in **History** and use **View originals** to inspect
+or restore either checkpoint. Restoring makes a new History entry, so the
+combined version remains available too.
 
 ## Move or back up a project
 

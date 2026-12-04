@@ -154,7 +154,7 @@ impl NativeProjectEffectExecutor {
                 let parent = resolvers.node(&parent_id)?;
                 if current.project.nodes.section(parent)
                     != Some(parchmint_domain::ProjectSection::Research)
-                    || sources.is_empty()
+                    || (sources.is_empty() && form != crate::ResearchImportForm::Summary)
                     || (form == crate::ResearchImportForm::Original && sources.len() != 1)
                 {
                     return Err(ProjectRuntimeError::InvalidEffect(
@@ -934,6 +934,7 @@ pub(crate) enum ProjectEffectCompletion {
     LoadedCommentDocuments(Box<ProjectSnapshot>),
     RefreshedSnapshot(Box<ProjectSnapshot>),
     WorkflowSnapshot(Box<ProjectSnapshot>),
+    AdoptedSnapshot(Box<ProjectSnapshot>),
     TreePaste {
         snapshot: Box<ProjectSnapshot>,
         kind: TreeClipboardKind,
@@ -2243,49 +2244,25 @@ fn research_html(
             "Research source links are invalid",
         ));
     }
-    let label = match form {
-        crate::ResearchImportForm::Summary => "AI-generated summary",
-        crate::ResearchImportForm::SourceLink => "Source links; original content is not copied",
-        crate::ResearchImportForm::Original => "Original source stored in this project",
-    };
-    let characters = answer.chars().collect::<Vec<_>>();
-    let mut spans = sources
-        .iter()
-        .filter_map(|source| {
-            let (start, end) = (source.start_index?, source.end_index?);
-            (start < end && end <= characters.len()).then_some((start, end, &source.url))
-        })
-        .collect::<Vec<_>>();
-    spans.sort_by_key(|(start, _, _)| *start);
-    let mut cited_answer = String::new();
-    let mut cursor = 0;
-    for (start, end, url) in spans {
-        if start < cursor {
-            continue;
+    let mut body = match form {
+        crate::ResearchImportForm::Summary => {
+            crate::assistant_markdown::research_html(answer, sources)
         }
-        cited_answer.push_str(&escape(
-            &characters[cursor..start].iter().collect::<String>(),
-        ));
-        cited_answer.push_str(&format!(
-            "<a href=\"{}\">{}</a>",
-            escape(url),
-            escape(&characters[start..end].iter().collect::<String>())
-        ));
-        cursor = end;
-    }
-    cited_answer.push_str(&escape(&characters[cursor..].iter().collect::<String>()));
-    let content = if form == crate::ResearchImportForm::Summary {
-        cited_answer
-    } else {
-        String::new()
+        crate::ResearchImportForm::SourceLink | crate::ResearchImportForm::Original => {
+            let label = if form == crate::ResearchImportForm::Original {
+                "Original source stored in this project"
+            } else {
+                "Source links; original content is not copied"
+            };
+            format!("<p>{label}</p><p>Question: {}</p>", escape(question))
+        }
     };
-    let mut body = format!(
-        "<p>{}</p><p>Question: {}</p><p>Source access date: {}</p><p>{}</p><p>Sources:</p>",
-        label,
-        escape(question),
-        timestamp.format("%Y-%m-%d UTC"),
-        content
-    );
+    if !sources.is_empty() {
+        body.push_str(&format!(
+            "<p>Sources · {}</p>",
+            timestamp.format("%Y-%m-%d UTC")
+        ));
+    }
     for source in sources {
         body.push_str(&format!(
             "<p><a href=\"{}\">{}</a></p>",
@@ -2507,6 +2484,15 @@ mod tests {
 
     #[test]
     fn research_import_escapes_untrusted_text_and_retains_source_provenance() {
+        let generated = research_html(
+            "Draft a harbor",
+            "A fictional harbor.",
+            &[],
+            crate::ResearchImportForm::Summary,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(generated, "<p>A fictional harbor.</p>");
         use parchmint_project_format::{CanonicalCodec, ProjectFormatCodec};
         let sources = vec![parchmint_assistant_api::WebCitation {
             url: "https://example.com/article?a=1&b=2".into(),
@@ -2524,7 +2510,8 @@ mod tests {
         .unwrap();
         assert!(body.contains("&lt;script&gt;"));
         assert!(body.contains("https://example.com/article?a=1&amp;b=2"));
-        assert!(body.contains("2023-11-14 UTC"));
+        assert!(body.contains("Sources · 2023-11-14 UTC"));
+        assert!(!body.contains("Question:"));
         ProjectFormatCodec::default()
             .decode_document(body.as_bytes())
             .unwrap();
@@ -2556,6 +2543,36 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn research_summary_markdown_opens_as_editable_supported_formatting() {
+        use parchmint_project_format::{CanonicalCodec, ProjectFormatCodec};
+        let body = research_html("Draft notes", "# Harbor\n\n**Keep** the *light*.\n\n- First\n  - Nested\n- Second\n\n> Remember the tide.\n\nUse `code` and ~~old~~.\n\n[Safe](https://example.com) [Unsafe](javascript:alert)\n\n![alt](https://example.com/pixel.png)\n\n<script>inert</script>", &[], crate::ResearchImportForm::Summary, 1_700_000_000).unwrap();
+        assert!(body.contains("<h1>Harbor</h1>"));
+        assert!(body.contains("<strong>Keep</strong>"));
+        assert!(body.contains("<em>light</em>"));
+        assert!(body.contains("<li>First"));
+        assert!(body.contains("<li>Nested"));
+        assert!(body.contains("<blockquote>Remember the tide.</blockquote>"));
+        assert!(body.contains("data-font-family=\"monospace\""));
+        assert!(body.contains("<s>old</s>"));
+        assert!(body.contains("href=\"https://example.com\""));
+        assert!(!body.contains("javascript:"));
+        assert!(!body.contains("<img"));
+        assert!(!body.contains("<script>"));
+        assert!(body.contains("&lt;script&gt;"));
+        ProjectFormatCodec::default()
+            .decode_document(body.as_bytes())
+            .unwrap();
+        let editor = parchmint_editor_core::EditorCoreSession::open(CanonicalDocumentLoad::new(
+            DocumentId::from_bytes([91; 16]),
+            body,
+        ))
+        .unwrap();
+        let saved = editor.canonical_projection();
+        assert!(saved.body().contains("<strong>Keep</strong>"));
+        assert!(!saved.body().contains("**Keep**"));
     }
 
     #[test]

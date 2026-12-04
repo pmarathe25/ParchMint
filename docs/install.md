@@ -19,8 +19,8 @@ can [build from source](https://github.com/pmarathe25/ParchMint#run-from-source)
 
 Double-click the `.msi` file and approve the installation prompt. Open
 **ParchMint** from the Start menu. The installer uses **Program Files** and
-requires administrator permission. Windows may warn that the installer is
-unsigned.
+requires administrator permission. Releases built with a trusted signing certificate
+identify their publisher; Windows SmartScreen may still display a reputation warning.
 
 To remove the app, open **Settings → Apps → Installed apps**, find **ParchMint**,
 and choose **Uninstall**.
@@ -30,17 +30,28 @@ and choose **Uninstall**.
 Open the `.dmg` file and drag **ParchMint.app** to **Applications**. Eject the disk
 image, then open ParchMint from Applications.
 
-Packages built from this version use an ad hoc signature and are not Apple notarized. If macOS blocks
-first launch because it cannot verify the developer, open **System Settings →
-Privacy & Security**, find the ParchMint notice, and choose **Open Anyway** after
-checking that the download came from the project's releases. For a damaged-app message, verify the download checksum and use a package built
-with the updated signing checks.
+Tagged releases require Developer ID signing and Apple notarization. Older releases
+and development builds may not have these credentials. If macOS blocks a download,
+check its origin and use a signed, notarized release.
 To remove ParchMint, move it from Applications to the Trash.
 
 ## Linux
 
-From the download folder, use `apt` to install the package and its dependencies.
-Substitute your downloaded filename:
+For automatic updates, use the signed APT repository after it has been published.
+Download the public key from `https://pmarathe25.github.io/ParchMint/parchmint-archive-key.asc`
+and verify its fingerprint against a trusted, independently provided ParchMint
+fingerprint before installing it as `/etc/apt/keyrings/parchmint.asc`. Then add:
+
+```text
+deb [arch=amd64 signed-by=/etc/apt/keyrings/parchmint.asc] https://pmarathe25.github.io/ParchMint stable main
+```
+
+to a file such as `/etc/apt/sources.list.d/parchmint.list`, and run
+`sudo apt update` followed by `sudo apt install parchmint`. Do not trust a key
+solely because it was downloaded from the same site as the repository.
+
+Alternatively, from the download folder, install the standalone DEB and its
+dependencies. Substitute your downloaded filename:
 
 ```sh
 sudo apt install ./ParchMint-0.1.1-linux-x86_64.deb

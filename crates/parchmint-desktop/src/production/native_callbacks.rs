@@ -1,5 +1,6 @@
 use super::dependencies::*;
 use super::*;
+use parchmint_ui_api::{GitHubRepository, GitHubRepositoryId, GitHubRepositoryList};
 
 #[derive(Default)]
 pub(super) struct ProductionUiState {
@@ -216,6 +217,9 @@ impl ProductionDesktopUi {
                 locked_project,
                 capture,
                 callbacks: Arc::new(ProductionUiCallbacks {
+                    github_authorizations: Default::default(),
+                    #[cfg(feature = "interaction-harness")]
+                    controls: self.controls.clone(),
                     runtime,
                     default_workspace: self.default_workspace.clone(),
                     registry: self.registry.clone(),
@@ -231,6 +235,9 @@ impl ProductionDesktopUi {
 }
 
 struct ProductionUiCallbacks {
+    github_authorizations: github_api::Authorizations,
+    #[cfg(feature = "interaction-harness")]
+    controls: ProductionControls,
     runtime: DesktopRuntime,
     pub(super) registry: IcedWindowRegistry,
     pub(super) editor: Arc<EditorIcedAdapter>,
@@ -240,7 +247,186 @@ struct ProductionUiCallbacks {
     pub(super) platform: UiPlatformServices,
 }
 
+impl ProductionUiCallbacks {
+    fn github_remote(
+        &self,
+        repository: GitHubRepositoryId,
+    ) -> Result<(GitHubRepository, parchmint_history_git2::HistoryRemote), String> {
+        #[cfg(feature = "interaction-harness")]
+        if let Some(entry) = self.controls.github_repository() {
+            let remote = self
+                .controls
+                .github_remote(repository.0)
+                .ok_or("The test remote is unavailable.")?;
+            return Ok((entry, remote));
+        }
+        let (metadata, remote) = github_api::verified_remote(
+            self.platform
+                .github_credentials
+                .as_deref()
+                .ok_or("System credential store is unavailable.")?,
+            repository.0,
+        )?;
+        Ok((metadata.into(), remote))
+    }
+}
+
 impl NativeDesktopCallbacks for ProductionUiCallbacks {
+    fn github_drafts(
+        &self,
+        repository: GitHubRepositoryId,
+    ) -> Result<Vec<parchmint_ui_api::GitHubDraft>, String> {
+        let (_, remote) = self.github_remote(repository)?;
+        match remote.inspect().map_err(|e| e.to_string())? {
+            parchmint_history_git2::RemoteHistoryInspection::Empty => {
+                Err("This repository is empty. Connect a local project first.".into())
+            }
+            parchmint_history_git2::RemoteHistoryInspection::Project { main, drafts } => {
+                let published = (!drafts.is_empty()).then_some((main, "published draft"));
+                Ok(published
+                    .into_iter()
+                    .chain(drafts.into_iter().map(|id| (id, "draft")))
+                    .map(|(checkpoint, label)| {
+                        let id = parchmint_domain::encode_stable_id(checkpoint.as_bytes());
+                        parchmint_ui_api::GitHubDraft {
+                            checkpoint,
+                            label: format!("{label} {}", &id[..12]),
+                        }
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    fn open_github_repository(
+        &self,
+        repository: GitHubRepositoryId,
+        parent: PathBuf,
+        draft: Option<history::CheckpointId>,
+    ) -> Result<NativeProjectOpenResult, String> {
+        let (metadata, remote) = self.github_remote(repository)?;
+        let (_, repo_name) = metadata
+            .full_name
+            .split_once('/')
+            .ok_or("Invalid GitHub repository name.")?;
+        let name = match draft {
+            Some(checkpoint) => format!(
+                "{repo_name}-draft-{}",
+                parchmint_domain::encode_stable_id(checkpoint.as_bytes())
+            ),
+            None => repo_name.to_owned(),
+        };
+        let destination = parent.join(name);
+        if destination.try_exists().map_err(|e| e.to_string())? {
+            return Err("The selected folder already contains this project. Choose another folder or open the existing copy.".into());
+        }
+        // Stage on the destination volume. A failed fetch or validation leaves
+        // the chosen folder free of partially materialized writing projects.
+        let staging = tempfile::Builder::new()
+            .prefix(".parchmint-download-")
+            .tempdir_in(&parent)
+            .map_err(|e| format!("Could not stage the project: {e}"))?;
+        let downloaded = staging.path().join("project");
+        remote
+            .open_project(&downloaded, draft)
+            .map_err(|e| e.to_string())?;
+        if destination.try_exists().map_err(|e| e.to_string())? {
+            return Err(
+                "Another project now occupies the destination. Choose another folder.".into(),
+            );
+        }
+        fs::rename(&downloaded, &destination)
+            .map_err(|e| format!("Could not place the downloaded project: {e}"))?;
+        if draft.is_none() {
+            let paths = block_on(self.platform.application_paths.application_paths())
+                .map_err(|e| e.to_string())?;
+            super::github_sync::bind_downloaded_project(
+                &paths.data().join("github-sync"),
+                &destination,
+                metadata,
+            )
+            .map_err(|e| {
+                format!(
+                    "The project was downloaded to {}. Open it locally to reconnect: {e}",
+                    destination.display()
+                )
+            })?;
+        }
+        self.open_project(destination)
+    }
+
+    fn github_available(&self) -> bool {
+        true
+    }
+
+    fn github_repositories(&self) -> Result<GitHubRepositoryList, String> {
+        #[cfg(feature = "interaction-harness")]
+        if let Some(entry) = self.controls.github_repository() {
+            return Ok(GitHubRepositoryList::Repositories(vec![entry]));
+        }
+        github_api::discover_repositories(
+            self.platform
+                .github_credentials
+                .as_deref()
+                .ok_or("System credential store is unavailable.")?,
+        )
+    }
+
+    fn begin_github_authorization(
+        &self,
+    ) -> Result<parchmint_ui_api::GitHubDeviceAuthorization, String> {
+        self.github_authorizations.begin()
+    }
+
+    fn finish_github_authorization(
+        &self,
+        authorization: &parchmint_ui_api::GitHubDeviceAuthorization,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        self.github_authorizations.finish(
+            &authorization.request_id,
+            &cancelled,
+            self.platform
+                .github_credentials
+                .as_deref()
+                .ok_or("System credential store is unavailable.")?,
+        )
+    }
+
+    fn open_github_link(&self, window: WindowCapability, url: String) -> Result<(), String> {
+        if url != github_api::VERIFY_URL
+            && url != github_api::CREATE_URL
+            && url != github_api::installation_url()
+        {
+            return Err("Unknown GitHub link.".into());
+        }
+        let intent = parchmint_platform_api::ValidatedExternalIntent::https_url(url)
+            .map_err(|e| e.to_string())?;
+        block_on(self.platform.external_open.open(window, intent))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn github_creation_url(&self) -> Option<String> {
+        Some(github_api::CREATE_URL.into())
+    }
+
+    fn github_installation_url(&self) -> String {
+        github_api::installation_url()
+    }
+
+    fn create_github_repository(&self, name: String) -> Result<GitHubRepository, String> {
+        let token = github_api::stored_token(
+            self.platform
+                .github_credentials
+                .as_deref()
+                .ok_or("System credential store is unavailable.")?,
+        )?;
+        Ok(github_api::GitHubClient::new()?
+            .create_private(&token, &name)?
+            .into())
+    }
+
     fn connect_chatgpt_plan(
         &self,
         window: parchmint_platform_api::WindowCapability,
@@ -350,17 +536,15 @@ impl NativeDesktopCallbacks for ProductionUiCallbacks {
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         super::assistant_config::validate_plan_access(access.as_ref())
             .map_err(|error| error.to_string())?;
-        let mut models = provider
-            .list_models(&secret, &cancelled)
+        let models = provider
+            .list_assistant_models(&secret, &cancelled)
             .map_err(|_| {
-                "Could not load models. Check provider access or enter a model in Settings."
+                "Could not load models. Check and save your provider connection in Settings, then reopen the model picker."
                     .to_owned()
             })?
             .into_iter()
             .map(|model| model.id)
             .collect::<Vec<_>>();
-        models.sort_unstable();
-        models.dedup();
         Ok(models)
     }
 

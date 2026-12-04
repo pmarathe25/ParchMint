@@ -31,7 +31,7 @@ fn request(text: &str) -> SpellcheckRequest {
 
 #[test]
 fn unicode_token_ranges_use_scalar_positions_and_keep_inner_apostrophes() {
-    let tokens = word_tokens("élan isn’t teh");
+    let tokens: Vec<_> = word_tokens("élan isn’t teh").collect();
     assert_eq!(
         tokens
             .iter()

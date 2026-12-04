@@ -370,6 +370,35 @@ fn checkpoint_retries_return_the_original_after_the_project_advances() {
 }
 
 #[test]
+fn first_page_can_be_read_without_loading_a_distant_ancestor() {
+    let project = LockedProject::new("paged-ancestor");
+    let store = project.initialize();
+    let mut oldest = String::new();
+    let mut latest = None;
+    for index in 1..=8 {
+        let version = ProjectVersion::named(&format!("Chapter {index}"));
+        project.write(&version);
+        latest =
+            Some(checkpoint(&store, index, &version, CheckpointCategory::ExplicitSave).unwrap());
+        if index == 1 {
+            oldest = git2::Repository::open(&project.path)
+                .unwrap()
+                .refname_to_id("refs/heads/main")
+                .unwrap()
+                .to_string();
+        }
+    }
+    let (directory, file) = oldest.split_at(2);
+    let old_object = project.path.join(".git/objects").join(directory).join(file);
+    make_writable(&old_object);
+    fs::write(old_object, b"damaged fixture object").unwrap();
+    let page = store.list(HistoryPageQuery::newest_first(1)).unwrap();
+    assert_eq!(Some(page.checkpoints[0].id), latest);
+    assert!(page.next_cursor.is_some());
+    assert!(store.list(HistoryPageQuery::newest_first(16)).is_err());
+}
+
+#[test]
 fn newest_first_order_and_cursor_continuation_stay_stable_after_an_append() {
     let project = LockedProject::new("ordering");
     let store = project.initialize();

@@ -56,6 +56,27 @@ where
         content: content.into(),
         outline: true,
         input_enabled: None,
+        activation: None,
+    }
+    .into()
+}
+
+/// Give a native pointer control a place in Tab navigation and keyboard activation.
+pub(crate) fn action<'a, Message: Clone + 'a>(
+    id: widget::Id,
+    content: impl Into<Element<'a, Message>>,
+    activation: Option<Message>,
+) -> Element<'a, Message> {
+    let content = content.into();
+    if activation.is_none() {
+        return content;
+    }
+    FocusableRegion {
+        id,
+        content,
+        outline: true,
+        input_enabled: None,
+        activation: activation.map(|message| Box::new(move || message.clone()) as _),
     }
     .into()
 }
@@ -72,6 +93,7 @@ where
         content: content.into(),
         outline: !matches!(target, F6Region::FocusedEditor | F6Region::Explorer),
         input_enabled: None,
+        activation: None,
     }
     .into()
 }
@@ -85,6 +107,7 @@ pub(crate) fn input_scope<'a, Message: 'a>(
         content: content.into(),
         outline: false,
         input_enabled: Some(enabled),
+        activation: None,
     }
     .into()
 }
@@ -94,6 +117,7 @@ struct FocusableRegion<'a, Message, Renderer = iced::Renderer> {
     content: Element<'a, Message, iced::Theme, Renderer>,
     outline: bool,
     input_enabled: Option<bool>,
+    activation: Option<Box<dyn Fn() -> Message + 'a>>,
 }
 
 #[derive(Default)]
@@ -190,6 +214,23 @@ where
         viewport: &Rectangle,
     ) {
         if self.input_enabled == Some(false) && !matches!(event, Event::Window(_)) {
+            return;
+        }
+        if let Some(activation) = &self.activation
+            && tree.state.downcast_ref::<State>().focused
+            && matches!(
+                event,
+                Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(
+                        iced::keyboard::key::Named::Enter | iced::keyboard::key::Named::Space
+                    ),
+                    modifiers,
+                    ..
+                }) if modifiers.is_empty()
+            )
+        {
+            shell.publish(activation());
+            shell.capture_event();
             return;
         }
         if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {

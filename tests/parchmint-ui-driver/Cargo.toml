@@ -16,5 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+parchmint-assistant-api = { path = "../../crates/parchmint-assistant-api" }
 parchmint-domain = { path = "../../crates/parchmint-domain" }
 parchmint-project-format = { path = "../../crates/parchmint-project-format" }

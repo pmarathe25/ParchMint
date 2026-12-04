@@ -725,14 +725,15 @@ pub(crate) fn panel<'a, Message: Clone + 'a>(
     panel_inner(trigger, content, theme, width, None, None)
 }
 
-pub(crate) fn panel_with_toggle<'a, Message: Clone + 'a>(
+/// An action panel that stays open while editing and closes on a committed action.
+pub(crate) fn panel_dismiss_on<'a, Message: Clone + 'a>(
     trigger: Element<'a, ()>,
     content: Element<'a, Message>,
     theme: ParchMintTheme,
     width: f32,
-    on_toggle: fn(bool) -> Message,
+    dismiss_on: fn(&Message) -> bool,
 ) -> Element<'a, Message> {
-    panel_inner(trigger, content, theme, width, Some(on_toggle), None)
+    panel_inner(trigger, content, theme, width, None, Some(dismiss_on))
 }
 
 /// A searchable panel whose committed actions dismiss it; editing does not.

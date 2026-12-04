@@ -535,6 +535,16 @@ impl fmt::Debug for ProjectSaveCoordinator {
 }
 
 impl ProjectSaveCoordinator {
+    /// Generation of the latest completed save, without copying revision maps.
+    pub fn saved_generation(&self) -> Option<SaveGeneration> {
+        self.status
+            .lock()
+            .expect("save status lock")
+            .saved_through
+            .as_ref()
+            .map(|saved| saved.generation)
+    }
+
     pub fn new(
         project: ProjectId,
         writer: Arc<dyn AtomicWriter>,

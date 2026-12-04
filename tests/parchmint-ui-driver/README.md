@@ -21,6 +21,16 @@ Shared `create_project`, `create_group`, and `create_document` helpers use rende
 controls and production services. Keep custom input paths for keyboard and focus
 regressions.
 
+`github_flows` uses a disposable bare repository and isolated application
+profiles. The desktop harness supplies repository discovery and advances the
+production sync probe explicitly. It exercises the rendered project menu, review,
+and History actions against the real save coordinator, project codec, and Git
+adapter.
+
+```console
+PARCHMINT_REVIEW_ARTIFACTS=/tmp/parchmint-github-review cargo test --locked -j 1 -p parchmint-ui-driver --test github_flows
+```
+
 ## Control time and completion order
 
 The harness drains task work between actions by default. It does not run native

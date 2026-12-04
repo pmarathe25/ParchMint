@@ -214,6 +214,7 @@ struct EditorSession<E: DocumentEngine> {
     document_id: DocumentId,
     primary_block: BlockId,
     revision: EditorRevision,
+    opened_revision: EditorRevision,
     next_transaction: u64,
     next_block: u64,
     views: BTreeMap<ViewId, EditorViewState>,
@@ -269,6 +270,7 @@ impl<E: DocumentEngine> EditorSession<E> {
             document_id,
             primary_block,
             revision,
+            opened_revision: revision,
             next_transaction: 1,
             next_block,
             views: BTreeMap::new(),
@@ -1384,6 +1386,61 @@ impl EditorCoreSession {
         position: DocumentPosition,
     ) -> Result<DocumentPosition, EditorError> {
         self.inner.map_position(from, through, position)
+    }
+
+    /// Revalidates a captured passage without reading or changing any view's
+    /// current selection. Edits outside the passage may move its scalar range;
+    /// any text edit through it invalidates its identity, even if later undone.
+    /// Callers must also retain the original shared-session identity.
+    pub fn validate_text_attachment(
+        &self,
+        captured_revision: EditorRevision,
+        captured_range: EditorSelection,
+        expected_text: &str,
+    ) -> Result<(EditorRevision, EditorSelection), EditorError> {
+        if captured_revision < self.inner.opened_revision || captured_revision > self.revision() {
+            return Err(invalid("attachment revision history is unavailable"));
+        }
+        let (mut start, length) = selection_range(captured_range)?;
+        if length == 0 || length != expected_text.chars().count() {
+            return Err(invalid("attachment text does not match its captured range"));
+        }
+        let mut end = start
+            .checked_add(length)
+            .ok_or_else(|| invalid("attachment range overflows"))?;
+        let first = self
+            .inner
+            .mappings
+            .partition_point(|mapping| mapping.revision <= captured_revision);
+        let mut previous = captured_revision.value();
+        for mapping in &self.inner.mappings[first..] {
+            if previous.checked_add(1) != Some(mapping.revision.value()) {
+                return Err(invalid("attachment revision history is incomplete"));
+            }
+            (start, end) = mapping
+                .mapping
+                .map_unchanged_range(start, end)
+                .map_err(engine_error)?;
+            previous = mapping.revision.value();
+        }
+        if previous != self.revision().value() {
+            return Err(invalid("attachment revision history is incomplete"));
+        }
+        let mapped = EditorSelection::new(
+            DocumentPosition::from(
+                u64::try_from(start)
+                    .map_err(|_| invalid("attachment position exceeds the public range"))?,
+            ),
+            DocumentPosition::from(
+                u64::try_from(end)
+                    .map_err(|_| invalid("attachment position exceeds the public range"))?,
+            ),
+        );
+        self.inner.validate_selection(mapped)?;
+        if self.inner.engine.selection_text(start, end - start) != expected_text {
+            return Err(invalid("attachment text changed"));
+        }
+        Ok((self.revision(), mapped))
     }
 
     /// Returns a deterministic snapshot of the current shared state.

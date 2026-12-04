@@ -17,7 +17,7 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
 struct State {
-    snapshot: AssistantConversationState,
+    snapshot: Arc<AssistantConversationState>,
     generation: u64,
     persisted: u64,
     active: bool,
@@ -223,7 +223,7 @@ impl ConversationStore {
             path,
             directories,
             state: Mutex::new(State {
-                snapshot,
+                snapshot: Arc::new(snapshot),
                 generation: 0,
                 persisted: 0,
                 active: false,
@@ -234,11 +234,13 @@ impl ConversationStore {
     }
 
     pub(super) fn snapshot(&self) -> Result<AssistantConversationState, String> {
-        self.0
+        let snapshot = self
+            .0
             .state
             .lock()
-            .map(|state| state.snapshot.clone())
-            .map_err(|_| "Assistant history is unavailable.".into())
+            .map(|state| Arc::clone(&state.snapshot))
+            .map_err(|_| "Assistant history is unavailable.".to_owned())?;
+        Ok(snapshot.as_ref().clone())
     }
 
     pub(super) fn write_pending(&self) -> Result<bool, String> {
@@ -268,7 +270,7 @@ impl ConversationStore {
             .generation
             .checked_add(1)
             .ok_or_else(|| "Assistant history is unavailable.".to_owned())?;
-        state.snapshot = snapshot;
+        state.snapshot = Arc::new(snapshot);
         state.failure = None;
         if !state.active {
             state.active = true;
@@ -429,7 +431,7 @@ fn hash_path(digest: &mut Sha256, path: &Path) {
 fn write_pending(inner: Arc<Inner>) {
     loop {
         let (generation, snapshot) = match inner.state.lock() {
-            Ok(state) => (state.generation, state.snapshot.clone()),
+            Ok(state) => (state.generation, Arc::clone(&state.snapshot)),
             Err(_) => return,
         };
         let result = write_snapshot(&inner.path, &inner.directories, generation, &snapshot);
@@ -466,8 +468,11 @@ fn write_snapshot(
 ) -> Result<(), String> {
     let fail = || "Could not durably save assistant history.".to_owned();
     validate_snapshot(snapshot, 3)?;
-    let bytes = serde_json::to_vec(&serde_json::json!({"version": 3, "state": snapshot}))
-        .map_err(|_| fail())?;
+    // Serialize directly into the versioned envelope, without materializing a
+    // second tree of every conversation string as serde_json::Value.
+    let mut bytes = br#"{"version":3,"state":"#.to_vec();
+    serde_json::to_writer(&mut bytes, snapshot).map_err(|_| fail())?;
+    bytes.push(b'}');
     if bytes.len() > MAX_BYTES {
         return Err(
             "Assistant history exceeds the local size limit; the previous copy was preserved."
@@ -611,6 +616,56 @@ mod tests {
             .collect::<String>();
         let legacy = data.join(format!("{name}.json"));
         (root, project, data, legacy)
+    }
+
+    #[test]
+    fn queued_snapshots_remain_immutable_and_direct_envelope_round_trips() {
+        let (root, project, data, _) = migration_fixture("shared-snapshot");
+        let store = ConversationStore::open(&data, b"project", &project).unwrap();
+        let first = AssistantConversationState::default();
+        store.queue(first.clone()).unwrap();
+        store.flush().unwrap();
+        let held = Arc::clone(&store.0.state.lock().unwrap().snapshot);
+        let mut second = first.clone();
+        second.threads.push(AssistantSavedThread {
+            mode: AssistantMode::Ask,
+            id: "retained".into(),
+            title: "Retained draft".into(),
+            auto_title: false,
+            active: true,
+            research_import: None,
+            draft: "Newest draft with quotes \" and a newline\n".into(),
+            prompt_history: Vec::new(),
+            turns: Vec::new(),
+            note_proposal: None,
+            interrupted_prompts: Vec::new(),
+            interrupted_modes: Vec::new(),
+            pinned_context: Vec::new(),
+            excluded_context: Vec::new(),
+            context_scope: None,
+            selection_only: false,
+        });
+        store.queue(second.clone()).unwrap();
+        store.flush().unwrap();
+        assert_eq!(held.as_ref(), &first);
+        assert!(!Arc::ptr_eq(&held, &store.0.state.lock().unwrap().snapshot));
+        let bytes = fs::read(&store.0.path).unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope["version"], 3);
+        assert_eq!(
+            serde_json::from_value::<AssistantConversationState>(envelope["state"].clone())
+                .unwrap(),
+            second
+        );
+        assert_eq!(
+            ConversationStore::open(&data, b"project", &project)
+                .unwrap()
+                .snapshot()
+                .unwrap(),
+            second
+        );
+        drop(store);
+        cleanup(&root);
     }
 
     #[test]
@@ -823,6 +878,7 @@ mod tests {
                         active: true,
                         research_import: None,
                         draft: format!("draft {index}"),
+                        prompt_history: Vec::new(),
                         turns: Vec::new(),
                         note_proposal: None,
                         interrupted_prompts: Vec::new(),
@@ -953,6 +1009,7 @@ mod tests {
                 active: true,
                 research_import: None,
                 draft,
+                prompt_history: Vec::new(),
                 turns: Vec::new(),
                 note_proposal: None,
                 interrupted_prompts: Vec::new(),

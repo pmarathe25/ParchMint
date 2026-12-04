@@ -253,10 +253,16 @@ impl<Message, Renderer: renderer::Renderer> Widget<Message, iced::Theme, Rendere
                 shell.capture_event();
                 return;
             }
-            // The assistant composer owns the primary-Enter shortcut while
-            // focused; elsewhere it remains the configured editor shortcut.
+            // Composer submission, completion and prompt recall precede global
+            // shortcuts. Modified arrows retain their normal selection/navigation.
             if *key == keyboard::Key::Named(keyboard::key::Named::Enter)
-                && *modifiers == keyboard::Modifiers::COMMAND
+                || (modifiers.is_empty()
+                    && matches!(
+                        key,
+                        keyboard::Key::Named(
+                            keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowDown
+                        )
+                    ))
             {
                 let mut focus = FocusedAssistantDraft::default();
                 self.content.as_widget_mut().operate(
@@ -538,6 +544,10 @@ struct FocusedTextInput {
     focused_bounds: Option<Rectangle>,
 }
 
+/// Read-only selectable text owns editing shortcuts without becoming an input
+/// eligible for the router's select-all-on-first-click behavior.
+pub(crate) struct ReadOnlyTextFocus(pub bool);
+
 #[derive(Default)]
 struct FocusedAssistantDraft(bool);
 
@@ -575,6 +585,20 @@ impl Operation for AssistantSendBounds {
 impl Operation for FocusedTextInput {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         operate(self);
+    }
+    fn custom(
+        &mut self,
+        _id: Option<&iced::widget::Id>,
+        bounds: Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if state
+            .downcast_ref::<ReadOnlyTextFocus>()
+            .is_some_and(|state| state.0)
+        {
+            self.focused = true;
+            self.focused_bounds = Some(bounds);
+        }
     }
     fn text_input(
         &mut self,

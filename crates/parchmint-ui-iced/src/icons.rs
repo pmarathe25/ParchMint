@@ -6,6 +6,14 @@ use parchmint_design_system::production_icon_svg;
 /// A product icon backed by pencil artwork or the design-system catalog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Icon {
+    Conversations,
+    AddNote,
+    More,
+    Add,
+    Refresh,
+    Copy,
+    Send,
+    Stop,
     Project,
     Rename,
     Move,
@@ -53,6 +61,14 @@ pub(crate) enum Icon {
 impl Icon {
     const fn catalog_name(self) -> &'static str {
         match self {
+            Self::Conversations => "assistant-conversations",
+            Self::AddNote => "add-note",
+            Self::More => "more",
+            Self::Add => "add",
+            Self::Refresh => "refresh",
+            Self::Copy => "copy",
+            Self::Send => "assistant-send",
+            Self::Stop => "assistant-stop",
             Self::Close => "close",
             Self::PreviousMatch => "previous-match",
             Self::NextMatch => "next-match",
@@ -310,6 +326,13 @@ pub(crate) fn icon_sized<'a>(icon: Icon, size: u16) -> Svg<'a> {
         .collect()
     });
     let pencil = match icon {
+        Icon::Send
+        | Icon::Stop
+        | Icon::More
+        | Icon::Add
+        | Icon::Refresh
+        | Icon::Copy
+        | Icon::AddNote => None,
         Icon::Project => Some("project-workspace"),
         Icon::Editor => Some("editor"),
         Icon::Overview => Some("overview-cards"),
@@ -321,7 +344,7 @@ pub(crate) fn icon_sized<'a>(icon: Icon, size: u16) -> Svg<'a> {
         Icon::NumberedList => Some("numbered-list"),
         Icon::Search => Some("search"),
         Icon::Link => Some("link"),
-        Icon::Comment => Some("comments"),
+        Icon::Comment | Icon::Conversations => Some("comments"),
         Icon::FocusWriting => Some("focus-mode"),
         Icon::Rename => Some("rename"),
         Icon::Move => Some("move"),
@@ -401,6 +424,12 @@ mod tests {
         assert_eq!(Icon::Link.catalog_name(), "format-link");
 
         for icon_kind in [
+            Icon::Conversations,
+            Icon::AddNote,
+            Icon::More,
+            Icon::Add,
+            Icon::Refresh,
+            Icon::Copy,
             Icon::Project,
             Icon::History,
             Icon::RecentlyDeleted,

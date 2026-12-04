@@ -5,6 +5,8 @@ use super::workflow_adapters::{ControlledExporter, spellcheck_fault};
 use super::*;
 
 pub(super) struct SharedServices {
+    pub(super) github_sync_data: std::path::PathBuf,
+    pub(super) github_device_alias: Option<Arc<str>>,
     pub(super) assistant_budget: Option<Arc<parchmint_assistant_budget::BudgetJournal>>,
     pub(super) assistant_conversations_dir: std::path::PathBuf,
     pub(super) editor: Arc<EditorIcedAdapter>,
@@ -236,7 +238,7 @@ pub(super) fn assemble_interaction_harness(
     assemble_with_platform(controls, platform, driver)
 }
 
-fn assemble_with_platform(
+pub(super) fn assemble_with_platform(
     controls: ProductionControls,
     platform: NativePlatform,
     driver: Arc<dyn super::native_callbacks::NativeDesktopDriver>,
@@ -271,7 +273,7 @@ fn assemble_with_platform(
         })
         .map_err(|error| StartupError::production("spellcheck", error))?,
     );
-    let ui_platform = UiPlatformServices::new(
+    let mut ui_platform = UiPlatformServices::new(
         platform.menus.clone(),
         platform.dialogs.clone(),
         platform.clipboard.clone(),
@@ -284,7 +286,11 @@ fn assemble_with_platform(
     .with_session_credentials(Arc::new(
         parchmint_platform_native::SessionCredentialStore::default(),
     ));
+    ui_platform.github_credentials = Some(platform.github_credentials.clone());
+    let github_sync_data = paths.data().join("github-sync");
     let shared = Arc::new(SharedServices {
+        github_device_alias: super::github_sync::device_alias(&github_sync_data),
+        github_sync_data,
         assistant_conversations_dir: paths.data().join("assistant-conversations"),
         assistant_budget: parchmint_assistant_budget::BudgetJournal::open(
             paths.data().join("assistant-usage.json"),

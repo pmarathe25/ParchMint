@@ -2,6 +2,8 @@
 
 mod action_menu;
 mod anchored_popover;
+mod assistant_history;
+mod assistant_markdown;
 mod async_service_feeds;
 mod card_frames;
 mod cards_layout;

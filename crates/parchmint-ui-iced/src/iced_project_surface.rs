@@ -47,6 +47,8 @@ pub(crate) enum ProjectSurfaceMessage {
     ReturnToWriting,
     SaveResearchOriginal(parchmint_domain::ResearchSourceId),
     OpenDocumentHistory(String),
+    ViewHistoryOriginals(String),
+    ManageGitHub,
     ShowProjectChooser,
     ToggleExplorer,
     ToggleInspector,
@@ -133,6 +135,7 @@ pub(crate) fn project_surface<'a>(
         "ParchMint",
         &layout,
         [true; 3],
+        None,
     )
 }
 
@@ -143,6 +146,7 @@ pub(crate) fn native_project_surface<'a>(
     editor_child: Element<'a, ProjectSurfaceMessage>,
     layout: &ShellLayout,
     inspector_expansion: [bool; 3],
+    github_status: Option<&'static str>,
 ) -> Element<'a, ProjectSurfaceMessage> {
     project_surface_with_layout(
         workspace,
@@ -152,6 +156,7 @@ pub(crate) fn native_project_surface<'a>(
         workspace.project_title(),
         layout,
         inspector_expansion,
+        github_status,
     )
 }
 
@@ -195,9 +200,11 @@ pub(crate) fn verification_project_surface<'a>(
         "The Glass Harbor",
         &layout,
         [true; 3],
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_surface_with_layout<'a>(
     workspace: &'a ProjectWorkspace,
     destination: RibbonDestination,
@@ -206,6 +213,7 @@ fn project_surface_with_layout<'a>(
     project_title: &'a str,
     layout: &ShellLayout,
     inspector_expansion: [bool; 3],
+    github_status: Option<&'static str>,
 ) -> Element<'a, ProjectSurfaceMessage> {
     let mut effective_layout = layout.clone();
     if destination == RibbonDestination::Cards {
@@ -329,6 +337,7 @@ fn project_surface_with_layout<'a>(
             shows_explorer && layout.explorer_is_visible(),
             shows_inspector && layout.inspector_is_visible(),
             destination == RibbonDestination::Editor,
+            github_status,
         ),
     ));
     let focused =
@@ -3318,19 +3327,21 @@ fn history_center<'a>(
     let restore: Element<'a, ProjectSurfaceMessage> = history
         .selected_checkpoint_id()
         .filter(|_| history.group_filter.is_none())
-        .and_then(|checkpoint_id| {
-            history
-                .checkpoints()
-                .iter()
-                .find(|checkpoint| checkpoint.checkpoint_id == checkpoint_id)
-                .map(|checkpoint| (checkpoint_id, checkpoint))
-        })
-        .map(|(checkpoint_id, _)| {
+        .map(|checkpoint_id| {
             let document_scope = history.active_document_filter().is_some();
-            column![
+            let has_originals = history.checkpoints().iter().any(|checkpoint| {
+                checkpoint.checkpoint_id == checkpoint_id
+                    && checkpoint.category == crate::HistoryCheckpointCategory::Combined
+            });
+            let view_originals = button(text("View originals").size(12)).on_press(
+                ProjectSurfaceMessage::ViewHistoryOriginals(checkpoint_id.to_owned()),
+            );
+            let actions = column![
                 button(
                     text(if document_scope {
                         "Restore document…"
+                    } else if history.is_original_selected() {
+                        "Restore original…"
                     } else {
                         "Restore project…"
                     })
@@ -3338,10 +3349,11 @@ fn history_center<'a>(
                 )
                 .on_press_maybe(
                     ((!document_scope || workspace.can_restore_history_document(checkpoint_id))
-                        && !history
-                            .preview()
-                            .and_then(|preview| preview.project_changes.as_ref())
-                            .is_some_and(|changes| changes.is_empty()))
+                        && (history.is_original_selected() && history.preview().is_some()
+                            || !history
+                                .preview()
+                                .and_then(|preview| preview.project_changes.as_ref())
+                                .is_some_and(|changes| changes.is_empty())))
                     .then_some(ProjectSurfaceMessage::Project(
                         ProjectMessage::RequestHistoryRestore {
                             checkpoint_id: checkpoint_id.to_owned(),
@@ -3351,9 +3363,13 @@ fn history_center<'a>(
                 .style(move |_, status| {
                     components::button_style(theme, ButtonKind::Primary, interaction(status, false))
                 })
-            ]
-            .spacing(8)
-            .into()
+            ];
+            let actions = if has_originals {
+                actions.push(view_originals)
+            } else {
+                actions
+            };
+            actions.spacing(8).into()
         })
         .unwrap_or_else(|| Space::new().height(0).into());
     let milestone_draft = history.named_snapshot_draft();
@@ -3735,7 +3751,7 @@ fn deleted_center<'a>(
     .into()
 }
 
-fn semantic_preview<'a>(
+pub(crate) fn semantic_preview<'a>(
     document: &'a parchmint_editor_api::SemanticDocument,
     theme: ParchMintTheme,
 ) -> Element<'a, ProjectSurfaceMessage> {
@@ -4481,7 +4497,7 @@ fn settings_content<'a>(
                 };
                 let mut setup = column![
                     components::muted_label(step),
-                    components::muted_label("2. Enter a model and key below, then save."),
+                    components::muted_label("2. Save your key, then choose a model."),
                 ]
                 .spacing(4);
                 if let Some((label, url)) = link {
@@ -4552,18 +4568,48 @@ fn settings_content<'a>(
                 );
             }
             if state.profile.authentication == AssistantAuthentication::ApiKey {
+                let key_saved = state.profile.provider == state.saved_profile.provider
+                    && state.profile.endpoint == state.saved_profile.endpoint
+                    && state.saved_profile.credential_reference.is_some();
+                content = content.push(
+                    row![
+                        text("API key").size(13),
+                        components::muted_label(
+                            if key_saved
+                                && state
+                                    .saved_profile
+                                    .credential_reference
+                                    .as_ref()
+                                    .is_some_and(|key| key.starts_with("session_"))
+                            {
+                                "✓ API key saved for this session"
+                            } else if key_saved {
+                                "✓ API key saved"
+                            } else {
+                                "No API key saved"
+                            }
+                        )
+                    ]
+                    .spacing(12),
+                );
                 content = content
-                    .push(text("API key").size(13))
                     .push(
-                        text_input("Enter a new API key", state.key.expose())
-                            .secure(true)
-                            .on_input(|value| {
-                                ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantKey(
-                                    crate::AssistantSecretDraft::new(value),
-                                ))
-                            })
-                            .padding(8)
-                            .size(14),
+                        text_input(
+                            if key_saved {
+                                "Replace saved API key"
+                            } else {
+                                "Enter API key"
+                            },
+                            state.key.expose(),
+                        )
+                        .secure(true)
+                        .on_input(|value| {
+                            ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantKey(
+                                crate::AssistantSecretDraft::new(value),
+                            ))
+                        })
+                        .padding(8)
+                        .size(14),
                     )
                     .push(
                         checkbox(state.session_only)
@@ -4575,15 +4621,102 @@ fn settings_content<'a>(
                             }),
                     );
             }
-            content = content.push(text("Model").size(13)).push(
-                text_input("Model identifier", &state.profile.model)
-                    .on_input(|value| {
-                        ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModel(value))
-                    })
-                    .padding(8)
-                    .size(14),
+            content = content
+                .push(text("Default model").size(13))
+                .push(assistant_model_picker(workspace, theme, true));
+            content = content.push(
+                button(
+                    row![
+                        text("System prompt").size(13),
+                        icon_sized(
+                            if state.show_system_prompt {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            14,
+                        ),
+                    ]
+                    .spacing(4)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .on_press(ProjectSurfaceMessage::Project(
+                    ProjectMessage::ToggleAssistantSystemPrompt,
+                ))
+                .style(move |_, status| {
+                    components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+                }),
             );
-            if state.profile.authentication != AssistantAuthentication::ChatGptPlan {
+            if state.show_system_prompt {
+                use parchmint_assistant_api::AssistantMode;
+                let mut modes = row![].spacing(8);
+                for (mode, label) in [
+                    (AssistantMode::Ask, "Ask"),
+                    (AssistantMode::Research, "Research"),
+                ] {
+                    let selected = state.system_prompt_mode == mode;
+                    modes = modes.push(
+                        button(text(label).size(13))
+                            .on_press(ProjectSurfaceMessage::Project(
+                                ProjectMessage::SelectAssistantSystemPrompt(mode),
+                            ))
+                            .style(move |_, status| {
+                                components::button_style(
+                                    theme,
+                                    ButtonKind::Tab,
+                                    interaction(status, selected),
+                                )
+                            }),
+                    );
+                }
+                let research = state.system_prompt_mode == AssistantMode::Research;
+                content = content
+                    .push(modes)
+                    .push(components::muted_label(if research {
+                        "Research system prompt"
+                    } else {
+                        "Ask system prompt"
+                    }));
+                if let Some(editor) = &state.system_prompt_editor {
+                    content = content.push(harness_target::target(
+                        HarnessTarget::AssistantSystemPrompt,
+                        text_editor(&editor.content)
+                            .on_action(|action| {
+                                ProjectSurfaceMessage::Project(
+                                    ProjectMessage::EditAssistantSystemPrompt(action),
+                                )
+                            })
+                            .height(220)
+                            .padding(8)
+                            .size(14)
+                            .style(move |_, status| multiline_field_style(theme, status)),
+                    ));
+                }
+                let overridden = if research {
+                    state.profile.research_system_prompt.is_some()
+                } else {
+                    state.profile.ask_system_prompt.is_some()
+                };
+                content = content.push(
+                    row![
+                        button(text("Restore default").size(13))
+                            .on_press_maybe(overridden.then_some(ProjectSurfaceMessage::Project(
+                                ProjectMessage::RestoreAssistantSystemPrompt
+                            )))
+                            .style(move |_, status| components::button_style(
+                                theme,
+                                ButtonKind::Secondary,
+                                interaction(status, false),
+                            )),
+                    ]
+                    .spacing(12)
+                    .align_y(iced::alignment::Vertical::Center),
+                );
+            }
+            if state.profile.authentication != AssistantAuthentication::ChatGptPlan
+                && state.profile.provider == AssistantProvider::OpenAi
+                && state.profile.model.trim() == "gpt-6.1-terra"
+            {
                 content = content.push(
                     button(
                         row![
@@ -4612,13 +4745,6 @@ fn settings_content<'a>(
                     }),
                 );
                 if state.show_budget {
-                    if state.profile.provider != AssistantProvider::OpenAi
-                        || state.profile.model.trim() != "gpt-6.1-terra"
-                    {
-                        content = content.push(components::muted_label(
-                            "Cost limit unavailable for this model",
-                        ));
-                    }
                     content = content
                         .push(text("ParchMint monthly limit (USD)").size(13))
                         .push(
@@ -6323,26 +6449,6 @@ fn inspector<'a>(
         };
         column![
             heading,
-            button(text("Ask with open document notes…").size(12))
-                .on_press_maybe(
-                    (editor
-                        .pane(crate::EditorPane::Primary)
-                        .active_document()
-                        .is_some()
-                        && workspace
-                            .assistant_thread(AssistantDockTab::Ask)
-                            .is_none_or(
-                                |thread| thread.pending.is_none() && !thread.selection_only
-                            ))
-                    .then_some(ProjectSurfaceMessage::Project(
-                        ProjectMessage::AskWithDocumentNotes
-                    ))
-                )
-                .style(move |_, status| components::button_style(
-                    theme,
-                    ButtonKind::Quiet,
-                    interaction(status, false)
-                )),
             crate::scroll_gate::smooth(scrollable(sections).height(Length::Fill)),
         ]
         .spacing(12)
@@ -6387,13 +6493,107 @@ fn inspector<'a>(
                 }),
         );
     }
-    focus::f6_region(
+    let inspector: Element<'a, ProjectSurfaceMessage> = focus::f6_region(
         F6Region::Inspector,
         container(panel.push(content))
             .padding(12)
             .width(width)
             .height(Length::Fill)
             .style(move |_| components::surface(theme, Surface::Sidebar, Interaction::Rest)),
+    );
+    let popup = if !notes_active
+        && let Some(thread) = workspace.assistant_thread(workspace.assistant_tab())
+        && let Some((node, point)) = &thread.reference_menu
+    {
+        let tab = workspace.assistant_tab();
+        let excluded = thread.excluded_context.contains(node);
+        let rule_action = |rule| {
+            ProjectSurfaceMessage::Project(ProjectMessage::ToggleAssistantContextRule {
+                tab,
+                conversation_id: thread.id.clone(),
+                node: node.clone(),
+                rule,
+            })
+        };
+        let mut options = column![].spacing(2);
+        if excluded {
+            options = options.push(context_menu_button(
+                "Include again",
+                rule_action(crate::AssistantContextRule::Excluded),
+                theme,
+            ));
+        } else {
+            options = options
+                .push(context_menu_button(
+                    "Remove reference",
+                    rule_action(crate::AssistantContextRule::Pinned),
+                    theme,
+                ))
+                .push(context_menu_button(
+                    "Exclude reference",
+                    rule_action(crate::AssistantContextRule::Excluded),
+                    theme,
+                ));
+            if tab == AssistantDockTab::Ask {
+                options = options.push(context_menu_button(
+                    "Only this reference",
+                    ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantContextScope {
+                        tab,
+                        conversation_id: thread.id.clone(),
+                        node: Some(node.clone()),
+                    }),
+                    theme,
+                ));
+            }
+        }
+        let menu = container(options)
+            .padding(6)
+            .width(208)
+            .style(move |_| components::surface(theme, Surface::Elevated, Interaction::Rest));
+        Some((menu.into(), *point))
+    } else {
+        None
+    };
+    let inspector = crate::anchored_popover::at_window_point(
+        inspector,
+        popup,
+        ProjectSurfaceMessage::Project(ProjectMessage::CloseAssistantReferenceMenu),
+    );
+    let conversation_popup = if !notes_active
+        && let Some(active) = workspace.assistant_thread(workspace.assistant_tab())
+        && let Some(id) = active.conversation_menu.as_deref()
+        && let Some(point) = active.conversation_menu_point
+        && let Some(thread) = workspace.assistant_conversation(id)
+        && !thread.renaming
+        && !thread.confirming_delete
+    {
+        Some((
+            container(assistant_conversation_menu_actions(workspace, id, theme))
+                .padding(6)
+                .width(240)
+                .style(move |_| components::surface(theme, Surface::Elevated, Interaction::Rest))
+                .into(),
+            point,
+        ))
+    } else {
+        None
+    };
+    crate::anchored_popover::at_window_point(
+        inspector,
+        conversation_popup,
+        ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantConversationRowMenu(None)),
+    )
+}
+
+fn assistant_tooltip<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    label: impl Into<String>,
+    theme: ParchMintTheme,
+) -> Element<'a, M> {
+    stationary_tooltip::tooltip(
+        content,
+        container(text(label.into()).size(12)).padding([4, 6]),
+        components::surface(theme, Surface::Elevated, Interaction::Rest),
     )
 }
 
@@ -6403,6 +6603,14 @@ fn assistant_mode_selector<'a>(
 ) -> Element<'a, ProjectSurfaceMessage> {
     let trigger = button(
         row![
+            icon_sized(
+                if tab == AssistantDockTab::Research {
+                    Icon::Search
+                } else {
+                    Icon::Comment
+                },
+                16
+            ),
             text(tab.label()).size(13),
             icon_sized(Icon::ChevronDown, 14)
         ]
@@ -6414,23 +6622,162 @@ fn assistant_mode_selector<'a>(
     .style(move |_, status| {
         components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
     });
-    let options = [
-        AssistantDockTab::Ask,
-        AssistantDockTab::Check,
-        AssistantDockTab::Research,
-    ]
-    .into_iter()
-    .map(|mode| {
-        (
-            mode.label().to_owned(),
-            ProjectSurfaceMessage::Project(ProjectMessage::SelectAssistantTab(mode)),
-        )
-    })
-    .collect();
+    let options = [AssistantDockTab::Ask, AssistantDockTab::Research]
+        .into_iter()
+        .map(|mode| {
+            (
+                mode.label().to_owned(),
+                ProjectSurfaceMessage::Project(ProjectMessage::SelectAssistantTab(mode)),
+            )
+        })
+        .collect();
     harness_target::target(
         HarnessTarget::AssistantMode,
-        crate::action_menu::anchored_menu(trigger.into(), options, theme, 144.0),
+        assistant_tooltip(
+            crate::action_menu::anchored_menu(trigger.into(), options, theme, 144.0),
+            if tab == AssistantDockTab::Research {
+                "Research · discuss and create notes in Research"
+            } else {
+                "Ask · read-only conversation"
+            },
+            theme,
+        ),
     )
+}
+
+fn assistant_conversation_actions<'a>(
+    workspace: &'a ProjectWorkspace,
+    id: &str,
+    tab: AssistantDockTab,
+    theme: ParchMintTheme,
+) -> iced::widget::Column<'a, ProjectSurfaceMessage> {
+    let quiet = move |_: &iced::Theme, status| {
+        components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+    };
+    let Some(thread) = workspace.assistant_conversation(id) else {
+        return column![];
+    };
+    if thread.renaming {
+        let rename_id = thread.id.clone();
+        return column![
+            components::muted_label("Conversation name"),
+            harness_target::target(
+                HarnessTarget::AssistantConversationName,
+                text_input("Conversation name", &thread.rename_draft)
+                    .id(HarnessTarget::AssistantConversationName.id())
+                    .on_input(move |name| ProjectSurfaceMessage::Project(
+                        ProjectMessage::SetAssistantConversationName {
+                            tab,
+                            conversation_id: rename_id.clone(),
+                            name
+                        }
+                    ))
+                    .on_submit(ProjectSurfaceMessage::Project(
+                        ProjectMessage::CommitAssistantConversationRename {
+                            tab,
+                            conversation_id: thread.id.clone()
+                        }
+                    ))
+                    .padding(6)
+                    .size(13)
+                    .width(Length::Fill)
+            ),
+            row![
+                button(text("Cancel").size(12))
+                    .on_press(ProjectSurfaceMessage::Project(
+                        ProjectMessage::CancelAssistantConversationAction(thread.id.clone())
+                    ))
+                    .style(move |_, status| components::button_style(
+                        theme,
+                        ButtonKind::Secondary,
+                        interaction(status, false)
+                    )),
+                button(
+                    row![
+                        icon_sized(Icon::Save, 16).style(move |_, _| iced::widget::svg::Style {
+                            color: Some(theme.palette().on_accent_text)
+                        }),
+                        text("Save name").size(12)
+                    ]
+                    .spacing(6)
+                )
+                .on_press(ProjectSurfaceMessage::Project(
+                    ProjectMessage::CommitAssistantConversationRename {
+                        tab,
+                        conversation_id: thread.id.clone()
+                    }
+                ))
+                .style(move |_, status| components::button_style(
+                    theme,
+                    ButtonKind::Primary,
+                    interaction(status, false)
+                )),
+            ]
+            .spacing(4)
+        ]
+        .spacing(6);
+    }
+    if thread.confirming_delete {
+        return column![
+            text(format!("Delete ‘{}’ and its messages?", thread.title)).size(12),
+            row![
+                button(text("Cancel").size(12))
+                    .on_press(ProjectSurfaceMessage::Project(
+                        ProjectMessage::CancelAssistantConversationAction(thread.id.clone())
+                    ))
+                    .style(quiet),
+                button(text("Delete").size(12))
+                    .on_press(ProjectSurfaceMessage::Project(
+                        ProjectMessage::ConfirmAssistantConversationDelete {
+                            tab,
+                            conversation_id: thread.id.clone()
+                        }
+                    ))
+                    .style(move |_, status| components::button_style(
+                        theme,
+                        ButtonKind::Destructive,
+                        interaction(status, false)
+                    )),
+            ]
+            .spacing(4)
+        ]
+        .spacing(6);
+    }
+    assistant_conversation_menu_actions(workspace, id, theme)
+}
+
+fn assistant_conversation_menu_actions<'a>(
+    workspace: &'a ProjectWorkspace,
+    id: &str,
+    theme: ParchMintTheme,
+) -> iced::widget::Column<'a, ProjectSurfaceMessage> {
+    let Some(thread) = workspace.assistant_conversation(id) else {
+        return column![];
+    };
+    let delete_enabled = !thread
+        .research_import
+        .as_ref()
+        .is_some_and(|draft| draft.pending || draft.uncertain);
+    column![
+        components::context_action_without_shortcut(
+            "Rename",
+            ProjectSurfaceMessage::Project(ProjectMessage::BeginAssistantConversationRenameById(
+                thread.id.clone()
+            )),
+            theme
+        ),
+        components::context_action_without_shortcut(
+            "Delete",
+            ProjectSurfaceMessage::Project(ProjectMessage::BeginAssistantConversationDeleteById(
+                thread.id.clone()
+            )),
+            theme
+        )
+        .on_press_maybe(delete_enabled.then(|| ProjectSurfaceMessage::Project(
+            ProjectMessage::BeginAssistantConversationDeleteById(thread.id.clone())
+        ))),
+    ]
+    .spacing(2)
 }
 
 fn assistant_conversation_controls<'a>(
@@ -6438,140 +6785,53 @@ fn assistant_conversation_controls<'a>(
     tab: AssistantDockTab,
     theme: ParchMintTheme,
 ) -> iced::widget::Column<'a, ProjectSurfaceMessage> {
-    let choices = workspace.assistant_conversation_choices(tab);
-    let thread = workspace.assistant_thread(tab);
-    let selected = thread
-        .and_then(|thread| choices.iter().find(|choice| choice.id == thread.id))
-        .map_or("Conversation", |choice| choice.label.as_str());
-    let quiet = move |_: &iced::Theme, status: iced::widget::button::Status| {
+    let quiet = move |_: &iced::Theme, status| {
         components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
     };
-    let selector_trigger = button(
-        row![
-            text(selected.to_owned()).size(13).width(Length::Fill),
-            icon_sized(Icon::ChevronDown, 16)
-        ]
-        .align_y(iced::alignment::Vertical::Center),
-    )
-    .width(Length::Fill)
-    .on_press(())
-    .style(quiet);
-    let options = choices
-        .into_iter()
-        .map(|choice| {
-            let active = thread.is_some_and(|thread| thread.id == choice.id);
-            (
-                choice.label,
-                ProjectSurfaceMessage::Project(ProjectMessage::SelectAssistantConversation {
-                    tab,
-                    id: choice.id,
-                }),
-                active,
-            )
-        })
-        .collect();
-    let selector = harness_target::target(
-        HarnessTarget::AssistantConversationPicker,
-        crate::action_menu::anchored_menu_with_selection(
-            selector_trigger.into(),
-            options,
-            theme,
-            240.0,
-        ),
+    let thread = workspace.assistant_thread(tab);
+    let title = thread.map_or("Conversation", |thread| thread.title.as_str());
+    let mut menu = thread.map_or_else(
+        || column![],
+        |thread| assistant_conversation_menu_actions(workspace, &thread.id, theme),
     );
-    let mut menu = column![].spacing(6);
-    if let Some(thread) = thread {
-        if thread.renaming {
-            let rename_id = thread.id.clone();
-            menu = menu.push(
-                row![
-                    harness_target::target(
-                        HarnessTarget::AssistantConversationName,
-                        text_input("Conversation name", &thread.rename_draft)
-                            .on_input(move |name| ProjectSurfaceMessage::Project(
-                                ProjectMessage::SetAssistantConversationName {
-                                    tab,
-                                    conversation_id: rename_id.clone(),
-                                    name
-                                }
-                            ))
-                            .on_submit(ProjectSurfaceMessage::Project(
-                                ProjectMessage::CommitAssistantConversationRename {
-                                    tab,
-                                    conversation_id: thread.id.clone()
-                                }
-                            ))
-                            .padding(6)
-                            .size(13)
-                            .width(Length::Fill)
-                    ),
-                    button(text("Save").size(12))
-                        .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::CommitAssistantConversationRename {
-                                tab,
-                                conversation_id: thread.id.clone()
-                            }
-                        ))
-                        .style(quiet),
-                ]
-                .spacing(4),
-            );
-        } else if thread.confirming_delete {
-            menu = menu.push(text(format!("Delete {}?", thread.title)).size(12));
-            menu = menu.push(
-                row![
-                    button(text("Cancel").size(12))
-                        .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::CancelAssistantConversationDelete(tab)
-                        ))
-                        .style(quiet),
-                    button(text("Delete").size(12))
-                        .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::ConfirmAssistantConversationDelete {
-                                tab,
-                                conversation_id: thread.id.clone()
-                            }
-                        ))
-                        .style(move |_, status| components::button_style(
-                            theme,
-                            ButtonKind::Destructive,
-                            interaction(status, false)
-                        )),
-                ]
-                .spacing(4),
-            );
-        } else {
-            let delete_enabled = !thread
-                .research_import
-                .as_ref()
-                .is_some_and(|draft| draft.pending || draft.uncertain);
-            menu = menu.push(
-                column![
-                    button(text("Rename").size(12))
-                        .width(Length::Fill)
-                        .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::BeginAssistantConversationRename(tab)
-                        ))
-                        .style(quiet),
-                    button(text("Delete").size(12))
-                        .width(Length::Fill)
-                        .on_press_maybe(delete_enabled.then_some(ProjectSurfaceMessage::Project(
-                            ProjectMessage::BeginAssistantConversationDelete(tab)
-                        )))
-                        .style(quiet),
-                ]
-                .spacing(2),
-            );
-        }
+    if tab == AssistantDockTab::Research
+        && !thread.is_some_and(|thread| thread.renaming || thread.confirming_delete)
+    {
+        menu = menu.push(harness_target::target(
+            HarnessTarget::AssistantAddSource,
+            button(row![icon_sized(Icon::Link, 16), text("Add source link").size(13)].spacing(6))
+                .width(Length::Fill)
+                .on_press_maybe(workspace.research_import().is_none().then_some(
+                    ProjectSurfaceMessage::Project(ProjectMessage::BeginManualResearchImport),
+                ))
+                .style(quiet),
+        ));
     }
-    column![
+    let actions_open = thread.is_some_and(|thread| thread.renaming || thread.confirming_delete);
+    let inline_actions = thread
+        .filter(|_| actions_open)
+        .map(|thread| assistant_conversation_actions(workspace, &thread.id, tab, theme));
+    let mut controls = column![
         row![
-            assistant_mode_selector(tab, theme),
-            selector,
+            container(text(title).size(13).wrapping(text::Wrapping::None))
+                .width(Length::Fill)
+                .clip(true),
+            stationary_tooltip::tooltip(
+                harness_target::target(
+                    HarnessTarget::AssistantConversationPicker,
+                    button(icon_sized(Icon::Conversations, 20))
+                        .on_press(ProjectSurfaceMessage::Project(
+                            ProjectMessage::ToggleAssistantConversationList(tab)
+                        ))
+                        .style(quiet)
+                ),
+                container(text("Conversations").size(12)).padding([4, 6]),
+                components::surface(theme, Surface::Elevated, Interaction::Rest)
+            ),
             stationary_tooltip::tooltip(
                 harness_target::target(
                     HarnessTarget::AssistantNewConversation,
-                    button(text("+").size(17))
+                    button(icon_sized(Icon::Add, 20))
                         .on_press(ProjectSurfaceMessage::Project(
                             ProjectMessage::NewAssistantConversation(tab)
                         ))
@@ -6583,11 +6843,25 @@ fn assistant_conversation_controls<'a>(
             stationary_tooltip::tooltip(
                 harness_target::target(
                     HarnessTarget::AssistantConversationMenu,
-                    crate::action_menu::panel(
-                        button(text("⋯").size(17)).on_press(()).style(quiet).into(),
+                    crate::action_menu::panel_dismiss_on(
+                        button(icon_sized(Icon::More, 20))
+                            .on_press(())
+                            .style(quiet)
+                            .into(),
                         menu.into(),
                         theme,
                         240.0,
+                        |message| matches!(
+                            message,
+                            ProjectSurfaceMessage::Project(
+                                ProjectMessage::BeginManualResearchImport
+                                    | ProjectMessage::BeginAssistantConversationRenameById(_)
+                                    | ProjectMessage::BeginAssistantConversationDeleteById(_)
+                                    | ProjectMessage::CommitAssistantConversationRename { .. }
+                                    | ProjectMessage::ConfirmAssistantConversationDelete { .. }
+                                    | ProjectMessage::CancelAssistantConversationAction(_)
+                            )
+                        )
                     )
                 ),
                 container(text("Conversation options").size(12)).padding([4, 6]),
@@ -6597,44 +6871,161 @@ fn assistant_conversation_controls<'a>(
         .spacing(4)
         .align_y(iced::alignment::Vertical::Center)
     ]
-    .spacing(6)
+    .spacing(6);
+    if let Some(actions) = inline_actions {
+        controls = controls.push(actions);
+    }
+    controls
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AssistantScopeChoice {
-    Automatic,
-    EditorSelection,
-    Item { id: String, title: String },
-}
-
-impl std::fmt::Display for AssistantScopeChoice {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Automatic => formatter.write_str("Automatic"),
-            Self::EditorSelection => formatter.write_str("Editor selection"),
-            Self::Item { title, .. } => write!(formatter, "Item: {title}"),
+fn assistant_conversations_surface<'a>(
+    workspace: &'a ProjectWorkspace,
+    tab: AssistantDockTab,
+    theme: ParchMintTheme,
+) -> iced::widget::Column<'a, ProjectSurfaceMessage> {
+    let quiet = move |_: &iced::Theme, status| {
+        components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+    };
+    let active = workspace.assistant_thread(tab);
+    let query = active.map_or("", |thread| thread.conversation_search.as_str());
+    let choices = workspace.assistant_conversation_search_results();
+    let mut list = column![].spacing(6).width(Length::Fill);
+    for (row_index, choice) in choices.into_iter().enumerate() {
+        let selected = active.is_some_and(|thread| thread.id == choice.id);
+        let id = choice.id.clone();
+        let mut title = row![text(choice.label).size(13).width(Length::Fill)].spacing(4);
+        if selected {
+            title = title.push(components::muted_label("Active"));
+        }
+        if choice.pending {
+            title = title.push(components::muted_label("Running"));
+        }
+        let mut content = column![title].spacing(3);
+        if !choice.preview.is_empty() {
+            content = content.push(components::muted_label(choice.preview));
+        }
+        let item = row![
+            button(content)
+                .width(Length::Fill)
+                .padding(8)
+                .on_press(ProjectSurfaceMessage::Project(
+                    ProjectMessage::SelectAssistantConversation {
+                        tab,
+                        id: choice.id.clone()
+                    }
+                ))
+                .style(move |_, status| components::button_style(
+                    theme,
+                    ButtonKind::Quiet,
+                    interaction(status, selected)
+                )),
+            assistant_tooltip(
+                crate::action_menu::panel_dismiss_on(
+                    button(icon_sized(Icon::More, 20))
+                        .padding(4)
+                        .on_press(())
+                        .style(quiet)
+                        .into(),
+                    assistant_conversation_menu_actions(workspace, &choice.id, theme).into(),
+                    theme,
+                    240.0,
+                    |_| true
+                ),
+                "Conversation options",
+                theme
+            ),
+        ]
+        .align_y(iced::alignment::Vertical::Center);
+        list = list.push(harness_target::target(
+            HarnessTarget::AssistantConversationRow(row_index),
+            right_click::right_click_area(item, move |point| {
+                ProjectSurfaceMessage::Project(ProjectMessage::OpenAssistantConversationRowMenu {
+                    id: id.clone(),
+                    point,
+                })
+            }),
+        ));
+        if workspace
+            .assistant_conversation(&choice.id)
+            .is_some_and(|thread| thread.renaming || thread.confirming_delete)
+        {
+            list = list.push(
+                container(assistant_conversation_actions(
+                    workspace, &choice.id, tab, theme,
+                ))
+                .padding(8)
+                .style(move |_| components::surface(theme, Surface::Elevated, Interaction::Rest)),
+            );
         }
     }
-}
-
-fn assistant_context_panel_toggled(open: bool) -> ProjectSurfaceMessage {
-    ProjectSurfaceMessage::Project(ProjectMessage::SetActiveAssistantContextControls(open))
+    if workspace.assistant_conversation_search_results().is_empty() {
+        list = list.push(components::muted_label(
+            "No conversations match your search.",
+        ));
+    }
+    column![
+        row![
+            text("Conversations").size(16).width(Length::Fill),
+            assistant_tooltip(
+                button(icon_sized(Icon::Close, 16))
+                    .on_press(ProjectSurfaceMessage::Project(
+                        ProjectMessage::ToggleAssistantConversationList(tab)
+                    ))
+                    .style(quiet),
+                "Back to chat",
+                theme
+            )
+        ]
+        .align_y(iced::alignment::Vertical::Center),
+        harness_target::target(
+            HarnessTarget::AssistantConversationSearch,
+            text_input("Search conversations", query)
+                .id(HarnessTarget::AssistantConversationSearch.id())
+                .on_input(|query| ProjectSurfaceMessage::Project(
+                    ProjectMessage::SetAssistantConversationSearch(query)
+                ))
+                .padding(8)
+                .size(13)
+        ),
+        harness_target::target(
+            HarnessTarget::AssistantNewConversation,
+            button(row![icon_sized(Icon::Add, 18), text("New conversation").size(13)].spacing(6))
+                .width(Length::Fill)
+                .on_press(ProjectSurfaceMessage::Project(
+                    ProjectMessage::NewAssistantConversation(tab)
+                ))
+                .style(quiet)
+        ),
+        scrollable(list).height(Length::Fill),
+    ]
+    .spacing(10)
+    .height(Length::Fill)
 }
 
 fn assistant_model_picker_toggled(open: bool) -> ProjectSurfaceMessage {
     ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModelPickerOpen(open))
 }
 
+fn assistant_settings_model_picker_toggled(open: bool) -> ProjectSurfaceMessage {
+    ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantSettingsModelPickerOpen(open))
+}
+
 fn assistant_model_picker<'a>(
     workspace: &'a ProjectWorkspace,
     theme: ParchMintTheme,
+    settings_mode: bool,
 ) -> Element<'a, ProjectSurfaceMessage> {
     let settings = workspace.assistant_settings();
-    let selected = &settings.saved_profile.model;
+    let profile = if settings_mode {
+        &settings.profile
+    } else {
+        &settings.saved_profile
+    };
+    let selected = &profile.model;
     let trigger = button(
         row![
             container(text(selected).size(12).wrapping(text::Wrapping::None))
-                .max_width(190)
+                .max_width(if settings_mode { 190 } else { 90 })
                 .clip(true),
             icon_sized(Icon::ChevronDown, 14)
         ]
@@ -6649,9 +7040,11 @@ fn assistant_model_picker<'a>(
     let mut items = column![].spacing(2);
     if settings.models_loading {
         items = items.push(components::muted_label("Loading models…"));
-    } else if let Some(error) = &settings.models_error {
+    }
+    if let Some(error) = &settings.models_error {
         items = items.push(components::muted_label(error.clone()));
-    } else {
+    }
+    if settings.models_profile.as_ref() == Some(profile) {
         if !settings.models.is_empty() {
             items = items.push(
                 text_input("Find a model", &settings.model_filter)
@@ -6668,15 +7061,18 @@ fn assistant_model_picker<'a>(
             .iter()
             .filter(|model| model.to_lowercase().contains(&filter));
         let mut count = 0;
-        for model in matches.take(100) {
+        let limit = if filter.is_empty() { 8 } else { 100 };
+        for model in matches.take(limit) {
             count += 1;
             let active = model == selected;
             items = items.push(
                 button(text(model.clone()).size(12))
                     .width(Length::Fill)
-                    .on_press(ProjectSurfaceMessage::Project(
-                        ProjectMessage::ChooseAssistantModel(model.clone()),
-                    ))
+                    .on_press(ProjectSurfaceMessage::Project(if settings_mode {
+                        ProjectMessage::SetAssistantModel(model.clone())
+                    } else {
+                        ProjectMessage::ChooseAssistantModel(model.clone())
+                    }))
                     .style(move |_, status| {
                         components::button_style(
                             theme,
@@ -6688,10 +7084,27 @@ fn assistant_model_picker<'a>(
         }
         if count == 0 {
             items = items.push(components::muted_label("No models found"));
-        } else if count == 100 {
-            items = items.push(components::muted_label("Search for more models"));
         }
     }
+    items = items.push(assistant_tooltip(
+        button(
+            row![
+                icon_sized(Icon::Refresh, 16),
+                text("Refresh models").size(12)
+            ]
+            .spacing(6),
+        )
+        .on_press_maybe(
+            (!settings.models_loading).then_some(ProjectSurfaceMessage::Project(
+                ProjectMessage::RefreshAssistantModels { settings_mode },
+            )),
+        )
+        .style(move |_, status| {
+            components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+        }),
+        "Refresh the cached model list",
+        theme,
+    ));
     items = items.push(iced::widget::rule::horizontal(1)).push(
         button(
             row![
@@ -6715,12 +7128,18 @@ fn assistant_model_picker<'a>(
                 .into(),
             theme,
             260.0,
-            assistant_model_picker_toggled,
+            if settings_mode {
+                assistant_settings_model_picker_toggled
+            } else {
+                assistant_model_picker_toggled
+            },
             |message| {
                 matches!(
                     message,
-                    ProjectSurfaceMessage::Project(ProjectMessage::ChooseAssistantModel(_))
-                        | ProjectSurfaceMessage::OpenAssistantSettings
+                    ProjectSurfaceMessage::Project(
+                        ProjectMessage::ChooseAssistantModel(_)
+                            | ProjectMessage::SetAssistantModel(_)
+                    ) | ProjectSurfaceMessage::OpenAssistantSettings
                 )
             },
         ),
@@ -6732,8 +7151,31 @@ fn assistant_thread_surface<'a>(
     theme: ParchMintTheme,
     configured: bool,
 ) -> iced::widget::Column<'a, ProjectSurfaceMessage> {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum HistoryItem {
+        Original(usize),
+        Earlier,
+        Turn(usize),
+        Divider(usize),
+        PendingPrompt,
+        PendingStatus,
+        Stream,
+        Error,
+        UsageNotice,
+        UsageActions,
+        Settings,
+        ProposedNoteLabel,
+        ProposedNote,
+        InterruptedLabel(usize),
+        Interrupted(usize),
+        Restore(usize),
+        Review,
+    }
     let tab = workspace.assistant_tab();
     let thread = workspace.assistant_thread(tab);
+    if thread.is_some_and(|thread| thread.list_open) {
+        return assistant_conversations_surface(workspace, tab, theme);
+    }
     let has_history = (tab == AssistantDockTab::Research
         && !workspace.active_research_originals().is_empty())
         || workspace.assistant_conversation_choices(tab).len() > 1
@@ -6768,20 +7210,43 @@ fn assistant_thread_surface<'a>(
         .spacing(8)
         .height(Length::Fill);
     }
-    let conversation_controls = assistant_conversation_controls(workspace, tab, theme);
-    if configured && let Some(draft) = workspace.research_import() {
-        return column![
-            conversation_controls,
-            research_import_preview(workspace, draft, theme)
-        ]
-        .spacing(10)
-        .height(Length::Fill);
+    let mut conversation_controls = assistant_conversation_controls(workspace, tab, theme);
+    if tab == AssistantDockTab::Research
+        && let Some(thread) = thread
+        && !thread.turns.is_empty()
+    {
+        conversation_controls = conversation_controls.push(assistant_tooltip(
+            button(
+                row![
+                    icon_sized(Icon::NewDocument, 16),
+                    text("Draft notes").size(13)
+                ]
+                .spacing(6),
+            )
+            .on_press_maybe(
+                (thread.pending.is_none() && thread.draft.trim().is_empty()).then(|| {
+                    ProjectSurfaceMessage::Project(ProjectMessage::DraftResearchNote {
+                        conversation_id: thread.id.clone(),
+                    })
+                }),
+            )
+            .style(move |_, status| {
+                components::button_style(theme, ButtonKind::Secondary, interaction(status, false))
+            }),
+            if thread.draft.trim().is_empty() {
+                "Turn this conversation into research notes"
+            } else {
+                "Finish or clear your draft before drafting notes"
+            },
+            theme,
+        ));
     }
     let conversation_id = thread.map_or_else(String::new, |thread| thread.id.clone());
-    let mut history = column![].spacing(12);
+    let mut history = crate::assistant_history::Items::new();
     if tab == AssistantDockTab::Research {
-        for original in workspace.active_research_originals() {
+        for (index, original) in workspace.active_research_originals().iter().enumerate() {
             history = history.push(
+                HistoryItem::Original(index),
                 button(text(format!("Save original: {}…", original.filename)).size(12))
                     .on_press(ProjectSurfaceMessage::SaveResearchOriginal(
                         original.source_id,
@@ -6797,13 +7262,27 @@ fn assistant_thread_surface<'a>(
         }
     }
     if let Some(thread) = thread {
-        for (index, turn) in thread.turns.iter().enumerate() {
-            let mut turn_content = column![components::muted_label(match turn.mode {
-                AssistantDockTab::Check => "Check",
-                AssistantDockTab::Research => "Web research",
-                _ => "Ask",
-            })]
-            .spacing(6);
+        let first_turn = thread.visible_turn_start();
+        if first_turn > 0 {
+            history = history.push(
+                HistoryItem::Earlier,
+                button(text(format!("Load earlier {}", first_turn.min(20))).size(13))
+                    .on_press(ProjectSurfaceMessage::Project(
+                        ProjectMessage::ShowEarlierAssistantTurns {
+                            conversation_id: thread.id.clone(),
+                        },
+                    ))
+                    .style(move |_, status| {
+                        components::button_style(
+                            theme,
+                            ButtonKind::Quiet,
+                            interaction(status, false),
+                        )
+                    }),
+            );
+        }
+        for (index, turn) in thread.turns.iter().enumerate().skip(first_turn) {
+            let mut turn_content = column![].spacing(8);
             if turn.mode != AssistantDockTab::Check
                 || turn.question != crate::project_workspace::DEFAULT_CHECK_PROMPT
             {
@@ -6816,6 +7295,87 @@ fn assistant_thread_surface<'a>(
                     ));
             }
             turn_content = turn_content.push(assistant_answer_text(&turn.result.response, theme));
+            for call in &turn.result.response.tool_calls {
+                if call.name == "open_document"
+                    && let Some(source_id) = call
+                        .arguments
+                        .get("source_id")
+                        .and_then(|value| value.as_str())
+                    && let Some(source) = turn
+                        .result
+                        .context
+                        .iter()
+                        .find(|source| source.source_id == source_id)
+                {
+                    turn_content = turn_content.push(
+                        button(
+                            row![
+                                icon_sized(Icon::OpenProject, 16),
+                                text(format!("Open {}", source.title)).size(12)
+                            ]
+                            .spacing(6),
+                        )
+                        .on_press_maybe(workspace.assistant_source_is_current(source).then(|| {
+                            ProjectSurfaceMessage::Project(ProjectMessage::OpenAssistantPassage(
+                                Box::new(source.clone()),
+                            ))
+                        }))
+                        .style(move |_, status| {
+                            components::button_style(
+                                theme,
+                                ButtonKind::Quiet,
+                                interaction(status, false),
+                            )
+                        }),
+                    );
+                }
+            }
+            if tab == AssistantDockTab::Research
+                && let Some(target) = &turn.result.edit_proposal_target
+                && let Some(replacement) = turn
+                    .result
+                    .response
+                    .tool_calls
+                    .iter()
+                    .find(|call| call.name == "edit_research_document")
+                    .and_then(|call| call.arguments.get("replacement"))
+                    .and_then(|value| value.as_str())
+            {
+                turn_content = turn_content
+                    .push(components::muted_label("Original"))
+                    .push(text(&target.original).size(13))
+                    .push(components::muted_label("Proposed"))
+                    .push(text(replacement).size(13))
+                    .push(
+                        row![
+                            button(text("Discard").size(12))
+                                .on_press(ProjectSurfaceMessage::Project(
+                                    ProjectMessage::DiscardResearchEdit {
+                                        conversation_id: thread.id.clone(),
+                                        turn: index
+                                    }
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Quiet,
+                                    interaction(status, false)
+                                )),
+                            button(text("Apply to Research").size(12))
+                                .on_press(ProjectSurfaceMessage::Project(
+                                    ProjectMessage::ApplyResearchEdit {
+                                        conversation_id: thread.id.clone(),
+                                        turn: index
+                                    }
+                                ))
+                                .style(move |_, status| components::button_style(
+                                    theme,
+                                    ButtonKind::Primary,
+                                    interaction(status, false)
+                                ))
+                        ]
+                        .spacing(6),
+                    );
+            }
             if turn.result.check_report_invalid {
                 turn_content = turn_content.push(components::muted_label("Unstructured check"));
             }
@@ -6860,13 +7420,8 @@ fn assistant_thread_surface<'a>(
                         if let Some(uncertainty) = &finding.uncertainty {
                             turn_content = turn_content.push(components::muted_label(uncertainty));
                         }
-                        for (evidence_index, source) in finding.evidence.iter().enumerate() {
+                        for source in &finding.evidence {
                             let current = workspace.assistant_source_is_current(source);
-                            let proposal_here = thread.edit_proposal.as_ref().filter(|proposal| {
-                                proposal.origin.turn == index
-                                    && proposal.origin.finding == finding_index
-                                    && proposal.origin.evidence == evidence_index
-                            });
                             let label = format!(
                                 "[{}] {}{}",
                                 source.source_id,
@@ -6894,154 +7449,16 @@ fn assistant_thread_surface<'a>(
                                     )
                                 }),
                             );
-                            if proposal_here.is_some() {
-                                turn_content = turn_content.push(components::muted_label("Before"));
-                            }
                             turn_content = turn_content.push(text(&source.text).size(12));
-                            if thread.edit_proposal.is_none()
-                                && thread.pending.is_none()
-                                && workspace
-                                    .check_edit_origin(
-                                        &thread.id,
-                                        index,
-                                        finding_index,
-                                        evidence_index,
-                                    )
-                                    .is_some()
-                            {
-                                turn_content = turn_content.push(
-                                    button(text("Propose edit").size(12))
-                                        .on_press(ProjectSurfaceMessage::Project(
-                                            ProjectMessage::ProposeCheckEdit {
-                                                conversation_id: thread.id.clone(),
-                                                turn: index,
-                                                finding: finding_index,
-                                                evidence: evidence_index,
-                                            },
-                                        ))
-                                        .style(move |_, status| {
-                                            components::button_style(
-                                                theme,
-                                                ButtonKind::Quiet,
-                                                interaction(status, false),
-                                            )
-                                        }),
-                                );
-                            }
-                            if let Some(proposal) = proposal_here {
-                                let target_id = parchmint_domain::encode_stable_id(
-                                    proposal.target.document.as_bytes(),
-                                );
-                                let current = workspace
-                                    .check_edit_is_current(&thread.id, &proposal.origin)
-                                    && workspace
-                                        .editor()
-                                        .pane(crate::EditorPane::Primary)
-                                        .active_document()
-                                        == Some(target_id.as_str());
-                                turn_content = turn_content
-                                    .push(components::muted_label("Proposed"))
-                                    .push(text(&proposal.replacement).size(12))
-                                    .push(
-                                        row![
-                                            button(text("Apply").size(12)).on_press_maybe(
-                                                current.then(|| ProjectSurfaceMessage::Project(
-                                                    ProjectMessage::ApplyCheckEdit {
-                                                        conversation_id: thread.id.clone()
-                                                    }
-                                                ))
-                                            ),
-                                            button(text("Discard").size(12)).on_press(
-                                                ProjectSurfaceMessage::Project(
-                                                    ProjectMessage::DiscardCheckEdit {
-                                                        conversation_id: thread.id.clone()
-                                                    }
-                                                )
-                                            ),
-                                        ]
-                                        .spacing(4),
-                                    );
-                                if let Some(warning) = &proposal.usage_warning {
-                                    turn_content =
-                                        turn_content.push(components::muted_label(warning));
-                                }
-                                if let (Some(cost), Some(total)) = (
-                                    proposal.estimated_cost_micros,
-                                    proposal.estimated_period_total_micros,
-                                ) {
-                                    turn_content =
-                                        turn_content.push(components::muted_label(format!(
-                                            "Est. ${:.4} · period ${:.2}",
-                                            cost as f64 / 1_000_000.0,
-                                            total as f64 / 1_000_000.0
-                                        )));
-                                }
-                            }
-                        }
-                        let selected =
-                            workspace.saved_check_decision(&thread.id, index, finding_index);
-                        if workspace
-                            .check_decision_candidate(
-                                &thread.id,
-                                index,
-                                finding_index,
-                                parchmint_domain::ContinuityDecision::Intentional,
-                            )
-                            .is_some()
-                        {
-                            let mut actions = row![].spacing(2);
-                            for (label, decision) in [
-                                (
-                                    "Intentional",
-                                    parchmint_domain::ContinuityDecision::Intentional,
-                                ),
-                                ("Dismiss", parchmint_domain::ContinuityDecision::Dismissed),
-                                ("Resolved", parchmint_domain::ContinuityDecision::Resolved),
-                            ] {
-                                let label = if selected == Some(decision) {
-                                    format!("✓ {label}")
-                                } else {
-                                    label.to_owned()
-                                };
-                                actions = actions.push(
-                                    button(text(label).size(12))
-                                        .padding([4, 6])
-                                        .on_press_maybe((selected != Some(decision)).then(|| {
-                                            ProjectSurfaceMessage::Project(
-                                                ProjectMessage::SetCheckDecision {
-                                                    conversation_id: thread.id.clone(),
-                                                    turn: index,
-                                                    finding: finding_index,
-                                                    decision,
-                                                },
-                                            )
-                                        }))
-                                        .style(move |_, status| {
-                                            components::button_style(
-                                                theme,
-                                                ButtonKind::Quiet,
-                                                interaction(status, false),
-                                            )
-                                        }),
-                                );
-                            }
-                            turn_content = turn_content.push(actions);
-                        } else if let Some(decision) = selected {
-                            let label = match decision {
-                                parchmint_domain::ContinuityDecision::Intentional => "Intentional",
-                                parchmint_domain::ContinuityDecision::Dismissed => "Dismissed",
-                                parchmint_domain::ContinuityDecision::Resolved => "Resolved",
-                            };
-                            turn_content = turn_content
-                                .push(components::muted_label(format!("{label} · Needs recheck")));
                         }
                     }
                 }
             }
-            if turn.result.context_truncated {
-                turn_content = turn_content.push(components::muted_label("Context incomplete"));
-            }
             if let Some(warning) = &turn.result.usage_warning
+                && warning != "No cost estimate or local spending limit."
+                && warning
+                    != "Using ChatGPT plan. Manage usage in ChatGPT settings; API spending limits do not apply."
+                && index + 1 == thread.turns.len()
                 && !thread.edit_proposal.as_ref().is_some_and(|proposal| {
                     proposal.origin.turn == index
                         && proposal.usage_warning.as_ref() == Some(warning)
@@ -7049,18 +7466,27 @@ fn assistant_thread_surface<'a>(
             {
                 turn_content = turn_content.push(components::muted_label(warning));
             }
-            if !turn.result.context_warnings.is_empty() {
-                turn_content = turn_content.push(components::muted_label("Unavailable sources"));
-            }
-            if !turn.result.context.is_empty() || !turn.result.context_warnings.is_empty() {
+            if !turn.result.context.is_empty()
+                || !turn.result.context_warnings.is_empty()
+                || turn.result.context_truncated
+            {
                 let expanded = thread.expanded_context.contains(&index);
+                let incomplete =
+                    turn.result.context_truncated || !turn.result.context_warnings.is_empty();
                 turn_content = turn_content.push(
                     button(
                         row![
                             text(if expanded {
                                 "Hide context".to_owned()
                             } else if turn.result.context.is_empty() {
-                                "Source issues".to_owned()
+                                if incomplete {
+                                    "Context incomplete"
+                                } else {
+                                    "Details"
+                                }
+                                .to_owned()
+                            } else if incomplete {
+                                format!("Context ({}) · incomplete", turn.result.context.len())
                             } else {
                                 format!("Context ({})", turn.result.context.len())
                             })
@@ -7157,8 +7583,21 @@ fn assistant_thread_surface<'a>(
                 }
             }
             for citation in &turn.result.response.web_citations {
-                turn_content = turn_content.push(
-                    button(text(&citation.title).size(12))
+                turn_content =
+                    turn_content.push(
+                        button(
+                            row![
+                                icon_sized(Icon::Link, 16),
+                                iced::widget::rich_text::<(), _, _, _>([iced::widget::span(
+                                    &citation.title
+                                )
+                                .underline(true)])
+                                .size(12)
+                                .color(theme.palette().accent),
+                                text("↗").size(12)
+                            ]
+                            .spacing(6),
+                        )
                         .on_press_maybe(citation.url.starts_with("https://").then(|| {
                             ProjectSurfaceMessage::OpenAssistantSource(citation.url.clone())
                         }))
@@ -7169,58 +7608,87 @@ fn assistant_thread_surface<'a>(
                                 interaction(status, false),
                             )
                         }),
-                );
+                    );
             }
-            if turn.mode == AssistantDockTab::Research
-                && !turn.result.response.web_citations.is_empty()
-            {
-                turn_content = turn_content.push(
-                    button(text("Save to Research…").size(12))
-                        .on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::BeginResearchImport {
-                                conversation_id: thread.id.clone(),
-                                turn: index,
-                            },
-                        ))
-                        .style(move |_, status| {
-                            components::button_style(
-                                theme,
-                                ButtonKind::Quiet,
-                                interaction(status, false),
-                            )
+            if tab == AssistantDockTab::Research && !turn.result.response.text.trim().is_empty() {
+                turn_content = turn_content.push(harness_target::target(
+                    HarnessTarget::AssistantSaveNote(index),
+                    button(
+                        row![icon_sized(Icon::Save, 16), text("Save note…").size(12)].spacing(6),
+                    )
+                    .on_press_maybe(workspace.research_import().is_none().then_some(
+                        ProjectSurfaceMessage::Project(ProjectMessage::BeginResearchImport {
+                            conversation_id: thread.id.clone(),
+                            turn: index,
+                        }),
+                    ))
+                    .style(move |_, status| {
+                        components::button_style(
+                            theme,
+                            ButtonKind::Secondary,
+                            interaction(status, false),
+                        )
+                    }),
+                ));
+            }
+            if index > first_turn {
+                history = history.push(
+                    HistoryItem::Divider(index),
+                    container(Space::new().height(1))
+                        .width(Length::Fill)
+                        .style(move |_| iced::widget::container::Style {
+                            background: Some(Background::Color(theme.palette().divider)),
+                            ..Default::default()
                         }),
                 );
             }
-            if index > 0 {
-                history =
-                    history.push(container(Space::new().height(1)).width(Length::Fill).style(
-                        move |_| iced::widget::container::Style {
-                            background: Some(Background::Color(theme.palette().divider)),
-                            ..Default::default()
-                        },
-                    ));
-            }
-            history = history.push(container(turn_content).width(Length::Fill));
+            history = history.push(
+                HistoryItem::Turn(index),
+                container(turn_content).width(Length::Fill),
+            );
+        }
+        if let Some(pending) = &thread.pending {
+            history = history.push(
+                HistoryItem::PendingPrompt,
+                text(&pending.prompt).size(14).font(Font {
+                    weight: font::Weight::Semibold,
+                    ..Font::with_name(UI_BODY.family)
+                }),
+            );
+            history = history.push(
+                HistoryItem::PendingStatus,
+                components::muted_label("Thinking…"),
+            );
         }
         if matches!(tab, AssistantDockTab::Ask | AssistantDockTab::Research)
             && thread.pending.is_some()
             && let Ok(preview) = thread.progress.lock()
             && !preview.is_empty()
         {
-            history = history.push(components::muted_label(preview.clone()));
+            history = history.push(
+                HistoryItem::Stream,
+                crate::assistant_markdown::streaming_view(thread.progress.clone(), theme),
+            );
         }
         if let Some(error) = &thread.error {
-            history = history.push(text(error).size(12).color(theme.palette().error));
+            history = history.push(
+                HistoryItem::Error,
+                text(error).size(12).color(theme.palette().error),
+            );
             if workspace.assistant_settings().saved_profile.authentication
                 == parchmint_preferences::AssistantAuthentication::ChatGptPlan
                 && error.contains(
                     &parchmint_assistant_api::AssistantError::PlanUsageLimitReached.to_string(),
                 )
             {
-                history = history.push(components::muted_label(
-                    "Requests are paused. Check usage, then enable another attempt.",
-                ));
                 history = history.push(
+                    HistoryItem::UsageNotice,
+                    components::muted_label(
+                        "Requests are paused. Check usage, then enable another attempt.",
+                    ),
+                );
+                history = history.push(
+                    HistoryItem::UsageActions,
                     row![
                         button(text("Manage usage ↗").size(12))
                             .on_press(ProjectSurfaceMessage::OpenAssistantSource(
@@ -7246,6 +7714,7 @@ fn assistant_thread_surface<'a>(
             }
             if error == &parchmint_assistant_api::AssistantError::MissingCredential.to_string() {
                 history = history.push(
+                    HistoryItem::Settings,
                     button(text("Open Settings").size(13))
                         .on_press(ProjectSurfaceMessage::OpenAssistantSettings)
                         .style(move |_, status| {
@@ -7259,14 +7728,21 @@ fn assistant_thread_surface<'a>(
             }
         }
         if let Some(proposal) = &thread.note_proposal {
-            history = history.push(components::muted_label("Proposed note"));
-            history = history.push(text(proposal).size(13));
+            history = history.push(
+                HistoryItem::ProposedNoteLabel,
+                components::muted_label("Proposed note"),
+            );
+            history = history.push(HistoryItem::ProposedNote, text(proposal).size(13));
         }
         for (index, prompt) in thread.interrupted_prompts.iter().enumerate() {
-            history = history.push(components::muted_label("Interrupted request"));
-            history = history.push(text(prompt).size(13));
+            history = history.push(
+                HistoryItem::InterruptedLabel(index),
+                components::muted_label("Interrupted request"),
+            );
+            history = history.push(HistoryItem::Interrupted(index), text(prompt).size(13));
             if thread.draft.is_empty() && thread.pending.is_none() {
                 history = history.push(
+                    HistoryItem::Restore(index),
                     button(text("Use request").size(12))
                         .on_press(ProjectSurfaceMessage::Project(
                             ProjectMessage::RestoreAssistantRequest {
@@ -7285,6 +7761,52 @@ fn assistant_thread_surface<'a>(
             }
         }
     }
+    if tab == AssistantDockTab::Research
+        && let Some(draft) = workspace.research_import()
+    {
+        history = history.push(
+            HistoryItem::Review,
+            container(research_import_preview(workspace, draft, theme))
+                .height(420)
+                .padding(12)
+                .style(move |_| components::surface(theme, Surface::Panel, Interaction::Rest)),
+        );
+    }
+    let history = harness_target::target(
+        HarnessTarget::AssistantHistory,
+        crate::assistant_history::view(history.into(), thread),
+    );
+    let mut history_layers = stack![history];
+    if thread.is_some_and(|thread| thread.history_away_from_latest) {
+        let jump = assistant_tooltip(
+            harness_target::target(
+                HarnessTarget::AssistantLatest,
+                button(icon_sized(Icon::ChevronDown, 18))
+                    .padding(6)
+                    .on_press(ProjectSurfaceMessage::Project(
+                        ProjectMessage::JumpToLatestAssistant {
+                            conversation_id: conversation_id.clone(),
+                        },
+                    ))
+                    .style(move |_, status| {
+                        components::button_style(
+                            theme,
+                            ButtonKind::Secondary,
+                            interaction(status, false),
+                        )
+                    }),
+            ),
+            "Jump to latest",
+            theme,
+        );
+        history_layers = history_layers.push(
+            container(jump)
+                .align_right(Length::Fill)
+                .align_bottom(Length::Fill)
+                .padding(iced::Padding::new(8.0).right(24.0)),
+        );
+    }
+    let history: Element<'_, _> = history_layers.into();
     if !configured {
         return column![
             conversation_controls,
@@ -7296,403 +7818,236 @@ fn assistant_thread_surface<'a>(
                     ButtonKind::Secondary,
                     interaction(status, false)
                 )),
-            crate::scroll_gate::smooth(
-                scrollable(
-                    container(history)
-                        .width(Length::Fill)
-                        .padding(iced::Padding::new(0.0).right(12))
-                )
-                .anchor_bottom()
-                .height(Length::Fill)
-            ),
+            history,
+            assistant_mode_selector(tab, theme),
         ]
         .spacing(12)
         .height(Length::Fill);
     }
-    let mut content = column![
-        conversation_controls,
-        crate::scroll_gate::smooth(
-            scrollable(
-                container(history)
-                    .width(Length::Fill)
-                    .padding(iced::Padding::new(0.0).right(12))
-            )
-            .anchor_bottom()
-            .height(Length::Fill)
-        )
-    ]
-    .spacing(10)
-    .height(Length::Fill);
-    if tab == AssistantDockTab::Check {
-        let target = workspace
-            .inspector_node_id()
-            .and_then(|node| workspace.explorer().title(node))
-            .unwrap_or("Select a document or group");
-        content = content.push(components::muted_label(format!("Checking: {target}")));
-    } else if tab == AssistantDockTab::Research {
-        content = content.push(
-            button(text("Add a source link…").size(12))
+    let mut content = column![conversation_controls, history]
+        .spacing(10)
+        .height(Length::Fill);
+    let draft = thread.map_or("", |thread| thread.draft.as_str());
+    let busy = thread.is_some_and(|thread| thread.pending.is_some());
+    let can_submit = !busy && !draft.trim().is_empty();
+    let choices = workspace.assistant_reference_choices();
+    let selected_reference = thread
+        .map_or(0, |thread| thread.reference_selected)
+        .min(choices.len().saturating_sub(1));
+    let completing = workspace.assistant_reference_query().is_some();
+    let completion_node = choices.get(selected_reference).map(|(id, _, _)| id.clone());
+    let mut composer = column![].spacing(6);
+    if let Some(thread) = thread {
+        // Existing conversation restrictions remain visible and removable.
+        let mut attachments = column![].spacing(2);
+        let mut reference_index = 0;
+        for (excluded, nodes) in [
+            (false, &thread.pinned_context),
+            (true, &thread.excluded_context),
+        ] {
+            for node in nodes {
+                let title = workspace
+                    .explorer()
+                    .title(node)
+                    .unwrap_or("Unavailable reference");
+                let node_id = node.clone();
+                let rule = if excluded {
+                    crate::AssistantContextRule::Excluded
+                } else {
+                    crate::AssistantContextRule::Pinned
+                };
+                let chip = row![
+                    icon_sized(
+                        if workspace
+                            .explorer()
+                            .row(node)
+                            .is_some_and(|row| row.kind == HierarchyRowKind::Group)
+                        {
+                            Icon::NewGroup
+                        } else {
+                            Icon::NewDocument
+                        },
+                        14
+                    ),
+                    text(format!(
+                        "{}{title}",
+                        if excluded { "Excluded: " } else { "" }
+                    ))
+                    .size(12)
+                    .width(Length::Fill),
+                    button(icon_sized(Icon::Close, 14))
+                        .on_press(ProjectSurfaceMessage::Project(
+                            ProjectMessage::ToggleAssistantContextRule {
+                                tab,
+                                conversation_id: conversation_id.clone(),
+                                node: node_id,
+                                rule
+                            }
+                        ))
+                        .style(move |_, status| components::button_style(
+                            theme,
+                            ButtonKind::Quiet,
+                            interaction(status, false)
+                        ))
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center);
+                let reference_node = node.clone();
+                attachments = attachments.push(harness_target::target(
+                    HarnessTarget::AssistantReference(reference_index),
+                    right_click::right_click_area(chip, move |point| {
+                        ProjectSurfaceMessage::Project(ProjectMessage::OpenAssistantReferenceMenu {
+                            node: reference_node.clone(),
+                            point,
+                        })
+                    }),
+                ));
+                reference_index += 1;
+            }
+        }
+        if !thread.pinned_context.is_empty() || !thread.excluded_context.is_empty() {
+            composer = composer.push(
+                container(crate::scroll_gate::smooth(scrollable(attachments))).max_height(92),
+            );
+        }
+        if let Some(scope) = &thread.context_scope {
+            composer = composer.push(
+                button(
+                    text(format!(
+                        "Only: {}  ×",
+                        workspace
+                            .explorer()
+                            .title(scope)
+                            .unwrap_or("Unavailable item")
+                    ))
+                    .size(12),
+                )
                 .on_press(ProjectSurfaceMessage::Project(
-                    ProjectMessage::BeginManualResearchImport,
+                    ProjectMessage::SetAssistantContextScope {
+                        tab,
+                        conversation_id: conversation_id.clone(),
+                        node: None,
+                    },
                 ))
                 .style(move |_, status| {
                     components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
                 }),
-        );
-    }
-    let mut footer_controls = column![assistant_model_picker(workspace, theme)].spacing(2);
-    let profile = &workspace.assistant_settings().saved_profile;
-    if profile.authentication == parchmint_preferences::AssistantAuthentication::ChatGptPlan {
-        footer_controls = footer_controls.push(
-            row![
-                components::muted_label(format!(
-                    "ChatGPT plan · {}",
-                    profile
-                        .chatgpt_account_label
-                        .as_deref()
-                        .unwrap_or("Connected account")
+            );
+        }
+        if let Some(attachment) = &thread.selection_attachment {
+            let selected = &attachment.selected;
+            let title = workspace
+                .node_for_document(&parchmint_domain::encode_stable_id(
+                    selected.document.as_bytes(),
                 ))
-                .width(Length::Fill),
-                button(text("Usage ↗").size(12))
-                    .on_press(ProjectSurfaceMessage::OpenAssistantSource(
-                        "https://chatgpt.com/settings/usage".into()
-                    ))
-                    .style(move |_, status| components::button_style(
+                .and_then(|id| workspace.explorer().title(&id))
+                .unwrap_or("Document");
+            composer = composer.push(assistant_tooltip(
+                button(
+                    row![
+                        icon_sized(Icon::BlockQuote, 16),
+                        text(format!("Selection · {title}")).size(12),
+                        icon_sized(Icon::Close, 14)
+                    ]
+                    .spacing(6),
+                )
+                .on_press(ProjectSurfaceMessage::Project(
+                    ProjectMessage::ClearAssistantSelectionAttachment,
+                ))
+                .style(move |_, status| {
+                    components::button_style(
                         theme,
-                        ButtonKind::Quiet,
-                        interaction(status, false)
+                        ButtonKind::Secondary,
+                        interaction(status, false),
+                    )
+                }),
+                format!(
+                    "{} · captured passage · click to remove",
+                    selected.text.chars().take(200).collect::<String>()
+                ),
+                theme,
+            ));
+        }
+        if thread.selection_only {
+            composer = composer.push(
+                button(text("Editor selection  ×").size(12))
+                    .on_press(ProjectSurfaceMessage::Project(
+                        ProjectMessage::SetAssistantSelectionOnly {
+                            tab,
+                            conversation_id: conversation_id.clone(),
+                            enabled: false,
+                        },
                     ))
-            ]
-            .spacing(4),
-        );
-    } else if profile.provider != parchmint_preferences::AssistantProvider::OpenAi
-        || profile.model.trim() != "gpt-6.1-terra"
-    {
-        footer_controls = footer_controls.push(components::muted_label("No local spending limit"));
-    }
-    if matches!(tab, AssistantDockTab::Ask | AssistantDockTab::Check) {
-        let open = thread.is_some_and(|thread| thread.context_controls_open);
-        let scope = if thread.is_some_and(|thread| thread.selection_only) {
-            "Selection".to_owned()
-        } else if let Some(id) = thread.and_then(|thread| thread.context_scope.as_deref()) {
-            workspace
-                .explorer()
-                .title(id)
-                .unwrap_or("Unavailable item")
-                .to_owned()
-        } else if thread.is_some_and(|thread| {
-            !thread.pinned_context.is_empty() || !thread.excluded_context.is_empty()
-        }) {
-            "Customized".to_owned()
-        } else {
-            "Automatic".to_owned()
-        };
-        let notes = match thread.and_then(|thread| thread.explicit_notes) {
-            Some(parchmint_ui_api::AssistantExplicitNotes::Document { .. }) => " · Current notes",
-            Some(parchmint_ui_api::AssistantExplicitNotes::Project { .. }) => " · Project notes",
-            None => "",
-        };
-        let trigger = button(
-            row![
-                text(format!("Context{notes} · {scope}")).size(12),
-                icon_sized(Icon::ChevronDown, 14),
-            ]
-            .spacing(4)
-            .align_y(iced::alignment::Vertical::Center),
-        )
-        .on_press(())
-        .padding([5, 4])
-        .style(move |_, status| {
-            components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
-        });
-        let context_panel: Element<'a, ProjectSurfaceMessage> = if open {
-            use crate::project_workspace::AssistantNotesChoice;
-            use parchmint_ui_api::AssistantExplicitNotes;
-
-            let scope_item = |id: &str| AssistantScopeChoice::Item {
-                id: id.to_owned(),
-                title: workspace
-                    .explorer()
-                    .title(id)
-                    .unwrap_or("Unavailable item")
-                    .to_owned(),
-            };
-            let mut choices = vec![
-                AssistantScopeChoice::Automatic,
-                AssistantScopeChoice::EditorSelection,
-            ];
-            if let Some(id) = thread.and_then(|thread| thread.context_scope.as_deref()) {
-                choices.push(scope_item(id));
-            }
-            if let Some(id) = workspace.inspector_node_id()
-                && !choices.iter().any(|choice| matches!(choice, AssistantScopeChoice::Item { id: existing, .. } if existing == id))
-            {
-                choices.push(scope_item(id));
-            }
-            let selected_scope = if thread.is_some_and(|thread| thread.selection_only) {
-                AssistantScopeChoice::EditorSelection
-            } else if let Some(id) = thread.and_then(|thread| thread.context_scope.as_deref()) {
-                scope_item(id)
-            } else {
-                AssistantScopeChoice::Automatic
-            };
-            let scope_conversation = conversation_id.clone();
-            let mut controls = column![
-                row![
-                    text("Scope").size(12),
-                    harness_target::target(
-                        HarnessTarget::AssistantScope,
-                        pick_list(choices, Some(selected_scope), move |choice| {
-                            let message = match choice {
-                                AssistantScopeChoice::Automatic => {
-                                    ProjectMessage::SetAssistantContextScope {
-                                        tab,
-                                        conversation_id: scope_conversation.clone(),
-                                        node: None,
-                                    }
-                                }
-                                AssistantScopeChoice::EditorSelection => {
-                                    ProjectMessage::SetAssistantSelectionOnly {
-                                        tab,
-                                        conversation_id: scope_conversation.clone(),
-                                        enabled: true,
-                                    }
-                                }
-                                AssistantScopeChoice::Item { id, .. } => {
-                                    ProjectMessage::SetAssistantContextScope {
-                                        tab,
-                                        conversation_id: scope_conversation.clone(),
-                                        node: Some(id),
-                                    }
-                                }
-                            };
-                            ProjectSurfaceMessage::Project(message)
-                        })
-                        .width(Length::Fill)
-                        .text_size(12)
-                        .padding([4, 6])
-                    ),
-                ]
-                .spacing(6)
-                .align_y(iced::alignment::Vertical::Center),
-            ]
-            .spacing(6);
-
-            if tab == AssistantDockTab::Ask {
-                let selected = thread.and_then(|thread| thread.explicit_notes);
-                let current_available = workspace
-                    .editor()
-                    .pane(crate::EditorPane::Primary)
-                    .active_document()
-                    .is_some_and(|id| workspace.node_for_document(id).is_some());
-                let available = thread.is_some_and(|thread| {
-                    thread.pending.is_none() && !thread.draft.trim().is_empty()
-                });
-                let note_scope_available = thread.is_some_and(|thread| !thread.selection_only);
-                let note_button = |label: &'static str, choice, is_selected, enabled| {
-                    let mut button = button(text(label).size(12)).style(move |_, status| {
+                    .style(move |_, status| {
                         components::button_style(
                             theme,
                             ButtonKind::Quiet,
-                            interaction(status, is_selected),
+                            interaction(status, false),
                         )
-                    });
-                    if enabled && available {
-                        button = button.on_press(ProjectSurfaceMessage::Project(
-                            ProjectMessage::SetAssistantNotes {
-                                conversation_id: conversation_id.clone(),
-                                choice,
-                            },
-                        ));
-                    }
-                    button
-                };
-                controls = controls.push(components::muted_label("Notes · this question"));
-                controls = controls.push(
-                    row![
-                        note_button(
-                            "By request",
-                            AssistantNotesChoice::ByRequest,
-                            selected.is_none(),
-                            true
-                        ),
-                        note_button(
-                            "Current",
-                            AssistantNotesChoice::CurrentDocument,
-                            matches!(selected, Some(AssistantExplicitNotes::Document { .. })),
-                            current_available && note_scope_available
-                        ),
-                        note_button(
-                            "Project",
-                            AssistantNotesChoice::Project,
-                            matches!(selected, Some(AssistantExplicitNotes::Project { .. })),
-                            note_scope_available
-                        ),
-                    ]
-                    .spacing(4)
-                    .align_y(iced::alignment::Vertical::Center),
-                );
-                if let Some(AssistantExplicitNotes::Document { document, .. }) = selected {
-                    let document_id = parchmint_domain::encode_stable_id(document.as_bytes());
-                    let node = workspace.node_for_document(&document_id);
-                    if node.as_deref() != workspace.inspector_node_id() {
-                        let title = node
-                            .and_then(|node| workspace.explorer().title(&node).map(str::to_owned))
-                            .unwrap_or_else(|| "Unavailable document".to_owned());
-                        controls =
-                            controls.push(components::muted_label(format!("Notes: {title}")));
-                    }
-                }
-                if matches!(selected, Some(AssistantExplicitNotes::Project { .. }))
-                    && thread.is_some_and(|thread| {
-                        thread.context_scope.is_some() || !thread.excluded_context.is_empty()
-                    })
-                {
-                    controls =
-                        controls.push(components::muted_label("Notes follow context limits"));
-                }
-            }
-            if thread.is_some_and(|thread| {
-                !thread.excluded_context.is_empty()
-                    || thread.context_scope.is_some()
-                    || thread.selection_only
-            }) {
-                controls = controls.push(components::muted_label("History excluded"));
-            }
-
-            if let Some(node) = workspace.inspector_node_id() {
-                let title = workspace
-                    .explorer()
-                    .title(node)
-                    .unwrap_or("Unavailable item");
-                let pinned = thread.is_some_and(|thread| thread.pinned_context.contains(node));
-                let excluded = thread.is_some_and(|thread| thread.excluded_context.contains(node));
-                controls = controls.push(
-                    row![
-                        components::muted_label(format!("Selected: {title}"))
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                        button(text(if pinned { "Unpin" } else { "Pin" }).size(12))
-                            .on_press(ProjectSurfaceMessage::Project(
-                                ProjectMessage::ToggleAssistantContextRule {
-                                    tab,
-                                    conversation_id: conversation_id.clone(),
-                                    node: node.to_owned(),
-                                    rule: crate::project_workspace::AssistantContextRule::Pinned,
-                                }
-                            ))
-                            .style(move |_, status| components::button_style(
-                                theme,
-                                ButtonKind::Quiet,
-                                interaction(status, false)
-                            )),
-                        button(text(if excluded { "Include again" } else { "Exclude" }).size(12))
-                            .on_press(ProjectSurfaceMessage::Project(
-                                ProjectMessage::ToggleAssistantContextRule {
-                                    tab,
-                                    conversation_id: conversation_id.clone(),
-                                    node: node.to_owned(),
-                                    rule: crate::project_workspace::AssistantContextRule::Excluded,
-                                }
-                            ))
-                            .style(move |_, status| components::button_style(
-                                theme,
-                                ButtonKind::Quiet,
-                                interaction(status, false)
-                            )),
-                    ]
-                    .spacing(4)
-                    .align_y(iced::alignment::Vertical::Center),
-                );
-            }
-
-            if let Some(thread) = thread {
-                let mut rules = column![].spacing(2);
-                let mut rule_count = 0;
-                for (rule, nodes) in [
-                    (
-                        crate::project_workspace::AssistantContextRule::Pinned,
-                        &thread.pinned_context,
-                    ),
-                    (
-                        crate::project_workspace::AssistantContextRule::Excluded,
-                        &thread.excluded_context,
-                    ),
-                ] {
-                    for node in nodes {
-                        if workspace.inspector_node_id() == Some(node.as_str()) {
-                            continue;
-                        }
-                        let title = workspace
-                            .explorer()
-                            .title(node)
-                            .unwrap_or("Unavailable item");
-                        let verb = match rule {
-                            crate::project_workspace::AssistantContextRule::Pinned => "Unpin",
-                            crate::project_workspace::AssistantContextRule::Excluded => {
-                                "Include again"
-                            }
-                        };
-                        rules = rules.push(
-                            button(text(format!("{verb}: {title}")).size(12))
-                                .on_press(ProjectSurfaceMessage::Project(
-                                    ProjectMessage::ToggleAssistantContextRule {
-                                        tab,
-                                        conversation_id: conversation_id.clone(),
-                                        node: node.clone(),
-                                        rule,
-                                    },
-                                ))
-                                .style(move |_, status| {
-                                    components::button_style(
-                                        theme,
-                                        ButtonKind::Quiet,
-                                        interaction(status, false),
-                                    )
-                                }),
-                        );
-                        rule_count += 1;
-                    }
-                }
-                if rule_count > 0 {
-                    controls = controls.push(
-                        container(crate::scroll_gate::smooth(
-                            scrollable(rules).height(Length::Shrink),
-                        ))
-                        .max_height(96),
-                    );
-                }
-            }
-            controls.into()
-        } else {
-            Space::new().height(0).into()
-        };
-        footer_controls = footer_controls.push(harness_target::target(
-            HarnessTarget::AssistantContext,
-            crate::action_menu::panel_with_toggle(
-                trigger.into(),
-                context_panel,
-                theme,
-                280.0,
-                assistant_context_panel_toggled,
-            ),
-        ));
+                    }),
+            );
+        }
     }
-    content = content.push(footer_controls);
-    let draft = thread.map_or("", |thread| thread.draft.as_str());
-    let busy = thread.is_some_and(|thread| thread.pending.is_some());
-    let can_submit = !busy && (tab == AssistantDockTab::Check || !draft.trim().is_empty());
+    let mut completion: Option<Element<'a, ProjectSurfaceMessage>> = None;
+    if completing {
+        let mut options = column![components::muted_label("References")].spacing(2);
+        for (index, (id, label, group)) in choices
+            .iter()
+            .enumerate()
+            .skip(selected_reference.saturating_sub(4))
+            .take(5)
+        {
+            options = options.push(
+                button(
+                    row![
+                        icon_sized(
+                            if *group {
+                                Icon::NewGroup
+                            } else {
+                                Icon::NewDocument
+                            },
+                            16
+                        ),
+                        text(label.clone())
+                            .size(12)
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                    ]
+                    .spacing(6),
+                )
+                .width(Length::Fill)
+                .on_press(ProjectSurfaceMessage::Project(
+                    ProjectMessage::AttachAssistantReference(id.clone()),
+                ))
+                .style(move |_, status| {
+                    components::button_style(
+                        theme,
+                        ButtonKind::Quiet,
+                        interaction(status, index == selected_reference),
+                    )
+                }),
+            );
+        }
+        if choices.is_empty() {
+            options = options.push(components::muted_label("No matching documents or groups"));
+        }
+        completion = Some(
+            container(crate::scroll_gate::smooth(scrollable(options)))
+                .max_height(180)
+                .padding(6)
+                .width(Length::Fill)
+                .style(move |_| components::surface(theme, Surface::Elevated, Interaction::Rest))
+                .into(),
+        );
+    }
     if let Some(thread) = thread {
         let input_conversation_id = conversation_id.clone();
         let submit_conversation_id = conversation_id.clone();
-        content = content.push(
+        let recall_older_prompt = thread.can_browse_prompt(-1);
+        let recall_newer_prompt = thread.can_browse_prompt(1);
+        composer = composer.push(
             text_editor(&thread.draft_editor)
                 .id(HarnessTarget::AssistantDraft.id())
-                .placeholder(if tab == AssistantDockTab::Check {
-                    "Optional focus for this check"
-                } else {
-                    "Write a question"
-                })
+                .placeholder("Message")
                 .on_action(move |action| {
                     ProjectSurfaceMessage::Project(ProjectMessage::EditAssistantDraft {
                         tab,
@@ -7701,52 +8056,97 @@ fn assistant_thread_surface<'a>(
                     })
                 })
                 .key_binding(move |press| {
-                    if let iced::keyboard::Key::Character(key) = &press.key
-                        && matches!(press.status, text_editor::Status::Focused { .. })
-                    {
-                        let undo = press.modifiers == iced::keyboard::Modifiers::COMMAND
-                            && key.eq_ignore_ascii_case("z");
-                        let redo = if cfg!(target_os = "macos") {
-                            press.modifiers
-                                == (iced::keyboard::Modifiers::COMMAND
-                                    | iced::keyboard::Modifiers::SHIFT)
-                                && key.eq_ignore_ascii_case("z")
-                        } else {
-                            press.modifiers == iced::keyboard::Modifiers::COMMAND
-                                && key.eq_ignore_ascii_case("y")
-                        };
-                        if undo || redo {
-                            return Some(text_editor::Binding::Custom(
-                                ProjectSurfaceMessage::Project(
-                                    ProjectMessage::UndoAssistantDraft {
+                    if matches!(press.status, text_editor::Status::Focused { .. }) {
+                        use iced::keyboard::{Key, Modifiers, key::Named};
+                        if press.key == Key::Named(Named::Enter)
+                            && press.modifiers == Modifiers::SHIFT
+                        {
+                            return Some(text_editor::Binding::Enter);
+                        }
+                        if completing && press.modifiers.is_empty() {
+                            let message = match press.key {
+                                Key::Named(Named::ArrowDown) => {
+                                    Some(ProjectMessage::MoveAssistantReference(1))
+                                }
+                                Key::Named(Named::ArrowUp) => {
+                                    Some(ProjectMessage::MoveAssistantReference(-1))
+                                }
+                                Key::Named(Named::Escape) => {
+                                    Some(ProjectMessage::DismissAssistantReference)
+                                }
+                                Key::Named(Named::Tab | Named::Enter) => completion_node
+                                    .clone()
+                                    .map(ProjectMessage::AttachAssistantReference),
+                                _ => None,
+                            };
+                            if let Some(message) = message {
+                                return Some(text_editor::Binding::Custom(
+                                    ProjectSurfaceMessage::Project(message),
+                                ));
+                            }
+                            if matches!(press.key, Key::Named(Named::Enter | Named::Tab)) {
+                                return None;
+                            }
+                        }
+                        if press.key == Key::Named(Named::Enter)
+                            && (press.modifiers.is_empty() || press.modifiers == Modifiers::COMMAND)
+                        {
+                            return can_submit.then(|| {
+                                text_editor::Binding::Custom(ProjectSurfaceMessage::Project(
+                                    ProjectMessage::SubmitAssistant {
                                         tab,
                                         conversation_id: submit_conversation_id.clone(),
-                                        redo,
                                     },
-                                ),
-                            ));
+                                ))
+                            });
                         }
-                    }
-                    if press.key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-                        && press.modifiers == iced::keyboard::Modifiers::COMMAND
-                        && matches!(press.status, text_editor::Status::Focused { .. })
-                    {
-                        return can_submit.then(|| {
-                            text_editor::Binding::Custom(ProjectSurfaceMessage::Project(
-                                ProjectMessage::SubmitAssistant {
-                                    tab,
-                                    conversation_id: submit_conversation_id.clone(),
-                                },
-                            ))
-                        });
+                        if press.modifiers.is_empty() {
+                            let direction = match press.key {
+                                Key::Named(Named::ArrowUp) if recall_older_prompt => Some(-1),
+                                Key::Named(Named::ArrowDown) if recall_newer_prompt => Some(1),
+                                _ => None,
+                            };
+                            if let Some(direction) = direction {
+                                return Some(text_editor::Binding::Custom(
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::BrowseAssistantPrompt {
+                                            tab,
+                                            conversation_id: submit_conversation_id.clone(),
+                                            direction,
+                                        },
+                                    ),
+                                ));
+                            }
+                        }
+                        if let Key::Character(key) = &press.key {
+                            let undo = press.modifiers == Modifiers::COMMAND
+                                && key.eq_ignore_ascii_case("z");
+                            let redo = (cfg!(target_os = "macos")
+                                && press.modifiers == (Modifiers::COMMAND | Modifiers::SHIFT)
+                                && key.eq_ignore_ascii_case("z"))
+                                || (!cfg!(target_os = "macos")
+                                    && press.modifiers == Modifiers::COMMAND
+                                    && key.eq_ignore_ascii_case("y"));
+                            if undo || redo {
+                                return Some(text_editor::Binding::Custom(
+                                    ProjectSurfaceMessage::Project(
+                                        ProjectMessage::UndoAssistantDraft {
+                                            tab,
+                                            conversation_id: submit_conversation_id.clone(),
+                                            redo,
+                                        },
+                                    ),
+                                ));
+                            }
+                        }
                     }
                     text_editor::Binding::from_key_press(press)
                 })
                 .height(Length::Shrink)
-                .min_height(48)
-                .max_height(112)
+                .min_height(64)
+                .max_height(128)
                 .padding(8)
-                .size(13)
+                .size(14)
                 .style(move |_, status| multiline_field_style(theme, status)),
         );
     }
@@ -7761,22 +8161,21 @@ fn assistant_thread_surface<'a>(
             conversation_id: conversation_id.clone(),
         }
     };
-    let button = button(
-        text(if busy {
-            "Stop"
-        } else if tab == AssistantDockTab::Research {
-            "Search web"
-        } else if tab == AssistantDockTab::Check {
-            "Check"
-        } else {
-            "Send"
-        })
-        .size(13),
+    let send = button(
+        icon_sized(if busy { Icon::Stop } else { Icon::Send }, 20).style(move |_, _| {
+            iced::widget::svg::Style {
+                color: Some(if busy {
+                    theme.palette().primary_text
+                } else if can_submit {
+                    theme.palette().on_accent_text
+                } else {
+                    theme.palette().secondary_text
+                }),
+            }
+        }),
     )
-    .on_press_maybe(
-        (busy || tab == AssistantDockTab::Check || !draft.trim().is_empty())
-            .then_some(ProjectSurfaceMessage::Project(action)),
-    )
+    .padding(5)
+    .on_press_maybe((busy || can_submit).then_some(ProjectSurfaceMessage::Project(action)))
     .style(move |_, status| {
         components::button_style(
             theme,
@@ -7788,26 +8187,60 @@ fn assistant_thread_surface<'a>(
             interaction(status, false),
         )
     });
-    let guarded_button: Element<'a, ProjectSurfaceMessage> = if busy {
-        button.into()
+    let guarded: Element<'a, ProjectSurfaceMessage> = if busy {
+        send.into()
     } else {
-        container(button)
+        container(send)
             .id(harness_target::assistant_send_guard_id())
             .into()
     };
-    content.push(stationary_tooltip::tooltip(
-        crate::harness_target::target(HarnessTarget::AssistantSubmit, guarded_button),
+    let submit = stationary_tooltip::tooltip(
+        harness_target::target(HarnessTarget::AssistantSubmit, guarded),
         container(
-            text(if cfg!(target_os = "macos") {
-                "⌘ Enter"
+            text(if busy {
+                "Stop response"
             } else {
-                "Ctrl+Enter"
+                "Send · Enter / New line · Shift+Enter"
             })
             .size(12),
         )
         .padding([4, 6]),
         components::surface(theme, Surface::Elevated, Interaction::Rest),
-    ))
+    );
+    let attach = stationary_tooltip::tooltip(
+        harness_target::target(
+            HarnessTarget::AssistantContext,
+            button(text("@").size(18))
+                .padding([2, 6])
+                .on_press(ProjectSurfaceMessage::Project(
+                    ProjectMessage::BeginAssistantReference,
+                ))
+                .style(move |_, status| {
+                    components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+                }),
+        ),
+        container(text("Attach document or group · @").size(12)).padding([4, 6]),
+        components::surface(theme, Surface::Elevated, Interaction::Rest),
+    );
+    let toolbar = row![
+        assistant_mode_selector(tab, theme),
+        assistant_model_picker(workspace, theme, false),
+        attach
+    ]
+    .spacing(2)
+    .align_y(iced::alignment::Vertical::Center);
+    composer = composer.push(toolbar.push(Space::new().width(Length::Fill)).push(submit));
+    let composer: Element<'a, ProjectSurfaceMessage> = container(composer)
+        .padding(6)
+        .width(Length::Fill)
+        .style(move |_| components::surface(theme, Surface::Panel, Interaction::Rest))
+        .into();
+    content = content.push(crate::anchored_popover::above(
+        composer,
+        completion,
+        ProjectSurfaceMessage::Project(ProjectMessage::DismissAssistantReference),
+    ));
+    content
 }
 
 fn research_import_preview<'a>(
@@ -7823,15 +8256,30 @@ fn research_import_preview<'a>(
         .cloned();
     let locked = draft.pending || draft.uncertain;
     let mut preview = column![
-        text("Save to Research").size(14),
-        text("Title").size(12),
-        text_input("Source title", &draft.title)
+        text(if draft.manual_url.is_some() {
+            "Add source"
+        } else {
+            "Research note"
+        })
+        .size(16),
+        components::muted_label("Title"),
+        harness_target::target(
+            HarnessTarget::ResearchNoteTitle,
+            text_input(
+                if draft.manual_url.is_some() {
+                    "Source title"
+                } else {
+                    "Note title"
+                },
+                &draft.title
+            )
             .on_input_maybe((!locked).then_some(|value| ProjectSurfaceMessage::Project(
                 ProjectMessage::SetResearchImportTitle(value)
             )))
             .padding(8)
-            .size(13),
-        text("Destination").size(12),
+            .size(13)
+        ),
+        components::muted_label("Destination"),
     ]
     .spacing(8);
     if locked {
@@ -7879,13 +8327,22 @@ fn research_import_preview<'a>(
                 .size(13),
         );
     }
-    preview = preview.push(text("Save as").size(12));
+    let has_form_choice = draft.manual_url.is_some() || !draft.sources.is_empty();
+    if has_form_choice {
+        preview = preview.push(components::muted_label("Save as"));
+    }
     let mut forms = row![].spacing(6);
     for (form, label) in [
-        (ResearchImportForm::Summary, "Summary"),
+        (ResearchImportForm::Summary, "Note"),
         (ResearchImportForm::SourceLink, "Source link"),
         (ResearchImportForm::Original, "Original file"),
     ] {
+        if draft.manual_url.is_none()
+            && draft.sources.is_empty()
+            && form != ResearchImportForm::Summary
+        {
+            continue;
+        }
         if draft.manual_url.is_none() || form != ResearchImportForm::Summary {
             let selected = draft.form == form;
             forms = forms.push(
@@ -7897,7 +8354,9 @@ fn research_import_preview<'a>(
             );
         }
     }
-    preview = preview.push(forms);
+    if has_form_choice {
+        preview = preview.push(forms);
+    }
     for (index, source) in draft.sources.iter().enumerate() {
         if draft.form == ResearchImportForm::Original {
             let selected = draft.original_source == index;
@@ -7909,44 +8368,83 @@ fn research_import_preview<'a>(
                     .style(move |_, status| flat_selection_button_style(theme, status, selected)),
             );
         }
-        preview = preview.push(text(format!("{} · {}", source.title, source.url)).size(12));
+        preview = preview.push(assistant_tooltip(
+            button(
+                row![
+                    icon_sized(Icon::Link, 16),
+                    text(&source.title).size(12),
+                    text("↗").size(12)
+                ]
+                .spacing(6),
+            )
+            .on_press_maybe(
+                source
+                    .url
+                    .starts_with("https://")
+                    .then(|| ProjectSurfaceMessage::OpenAssistantSource(source.url.clone())),
+            )
+            .style(move |_, status| {
+                let mut style =
+                    components::button_style(theme, ButtonKind::Quiet, interaction(status, false));
+                style.text_color = theme.palette().accent;
+                style
+            }),
+            source.url.clone(),
+            theme,
+        ));
     }
     if draft.form == ResearchImportForm::Summary {
-        preview = preview.push(text(&draft.answer).size(13));
+        preview = preview
+            .push(components::muted_label("Note · Markdown"))
+            .push(harness_target::target(
+                HarnessTarget::ResearchNoteBody,
+                text_editor(&draft.answer_editor)
+                    .on_action(|action| {
+                        ProjectSurfaceMessage::Project(ProjectMessage::EditResearchImportBody(
+                            action,
+                        ))
+                    })
+                    .height(Length::Shrink)
+                    .min_height(120)
+                    .max_height(200)
+                    .padding(8)
+                    .size(14)
+                    .style(move |_, status| multiline_field_style(theme, status)),
+            ));
     }
-    let actions = row![
-        button(text("Save").size(13))
-            .on_press_maybe(
-                (!draft.pending
-                    && !draft.uncertain
-                    && !draft.title.trim().is_empty()
-                    && draft.manual_url.as_ref().is_none_or(|url| url
-                        .trim()
-                        .starts_with("https://")
-                        && parchmint_platform_api::ValidatedExternalIntent::browser_url(
-                            url.trim()
-                        )
-                        .is_ok()))
-                .then_some(ProjectSurfaceMessage::Project(
-                    ProjectMessage::ConfirmResearchImport
-                ))
-            )
-            .style(move |_, status| components::button_style(
-                theme,
-                ButtonKind::Primary,
-                interaction(status, false)
-            )),
-        button(text("Cancel").size(13))
-            .on_press_maybe((!draft.pending).then_some(ProjectSurfaceMessage::Project(
-                ProjectMessage::CancelResearchImport
-            )))
-            .style(move |_, status| components::button_style(
-                theme,
-                ButtonKind::Quiet,
-                interaction(status, false)
-            )),
-    ]
-    .spacing(8);
+    let save = button(
+        row![
+            icon_sized(Icon::Save, 16).style(move |_, _| iced::widget::svg::Style {
+                color: Some(theme.palette().on_accent_text)
+            }),
+            text("Save").size(13)
+        ]
+        .spacing(6),
+    )
+    .on_press_maybe(
+        (!draft.pending
+            && !draft.uncertain
+            && !draft.title.trim().is_empty()
+            && draft.manual_url.as_ref().is_none_or(|url| {
+                url.trim().starts_with("https://")
+                    && parchmint_platform_api::ValidatedExternalIntent::browser_url(url.trim())
+                        .is_ok()
+            }))
+        .then_some(ProjectSurfaceMessage::Project(
+            ProjectMessage::ConfirmResearchImport,
+        )),
+    )
+    .style(move |_, status| {
+        components::button_style(theme, ButtonKind::Primary, interaction(status, false))
+    });
+    let cancel = button(text("Cancel").size(13))
+        .on_press_maybe((!draft.pending).then_some(ProjectSurfaceMessage::Project(
+            ProjectMessage::CancelResearchImport,
+        )))
+        .style(move |_, status| {
+            components::button_style(theme, ButtonKind::Secondary, interaction(status, false))
+        });
+    let actions = row![cancel, Space::new().width(Length::Fill), save].spacing(8);
     column![
         crate::scroll_gate::smooth(scrollable(preview).height(Length::Fill)),
         actions
@@ -7959,41 +8457,7 @@ fn assistant_answer_text<'a>(
     response: &'a parchmint_assistant_api::AssistantResponse,
     theme: ParchMintTheme,
 ) -> Element<'a, ProjectSurfaceMessage> {
-    let characters = response.text.chars().collect::<Vec<_>>();
-    let mut citations = response
-        .web_citations
-        .iter()
-        .filter_map(|citation| {
-            let (start, end) = (citation.start_index?, citation.end_index?);
-            (start < end && end <= characters.len() && citation.url.starts_with("https://"))
-                .then_some((start, end, citation.url.clone()))
-        })
-        .collect::<Vec<_>>();
-    citations.sort_by_key(|citation| citation.0);
-    let mut spans = Vec::new();
-    let mut cursor = 0;
-    for (start, end, url) in citations {
-        if start < cursor {
-            continue;
-        }
-        if start > cursor {
-            spans.push(span(characters[cursor..start].iter().collect::<String>()));
-        }
-        spans.push(
-            span(characters[start..end].iter().collect::<String>())
-                .color(theme.palette().accent)
-                .underline(true)
-                .link(url),
-        );
-        cursor = end;
-    }
-    if cursor < characters.len() {
-        spans.push(span(characters[cursor..].iter().collect::<String>()));
-    }
-    rich_text(spans)
-        .size(u32::from(UI_BODY.size))
-        .on_link_click(ProjectSurfaceMessage::OpenAssistantSource)
-        .into()
+    crate::assistant_markdown::response_view(response, theme)
 }
 
 fn status_bar<'a>(
@@ -8002,6 +8466,7 @@ fn status_bar<'a>(
     explorer_visible: bool,
     inspector_visible: bool,
     show_companion: bool,
+    github_status: Option<&'static str>,
 ) -> Element<'a, ProjectSurfaceMessage> {
     let link_label = workspace
         .editor()
@@ -8077,7 +8542,7 @@ fn status_bar<'a>(
     if show_companion {
         content = content.push(explorer_control);
     }
-    let content = content
+    let mut content = content
         .push(text(active_count).size(12))
         .push(
             text(format!(
@@ -8105,6 +8570,23 @@ fn status_bar<'a>(
             .clip(true),
         )
         .push(text(label).size(12));
+    if let Some(status) = github_status {
+        let sync_button = button(
+            row![icon_sized(Icon::Refresh, 14), text(status).size(12)]
+                .align_y(iced::alignment::Vertical::Center)
+                .spacing(SPACING_4),
+        )
+        .padding([2, 6])
+        .on_press(ProjectSurfaceMessage::ManageGitHub)
+        .style(move |_, status| {
+            components::button_style(theme, ButtonKind::Quiet, interaction(status, false))
+        });
+        content = content.push(stationary_tooltip::tooltip(
+            sync_button,
+            container(text("Open GitHub sync").size(12)).padding([4, 6]),
+            components::surface(theme, Surface::Elevated, Interaction::Rest),
+        ));
+    }
     let content = if show_companion {
         content.push(comments_control)
     } else {
@@ -8644,7 +9126,7 @@ mod tests {
         );
         assert!(
             simulator
-                .find("2. Enter a model and key below, then save.")
+                .find("2. Save your key, then choose a model.")
                 .is_ok()
         );
         simulator.click("Open OpenAI API keys").unwrap();
@@ -8701,7 +9183,7 @@ mod tests {
         );
         assert!(
             simulator
-                .find("2. Enter a model and key below, then save.")
+                .find("2. Save your key, then choose a model.")
                 .is_err()
         );
         assert!(simulator.find("Enter a new API key").is_err());
@@ -8750,6 +9232,7 @@ mod tests {
             conversation_id: ask_id.clone(),
             value: "Keep the first conversation draft".into(),
         });
+        workspace.assistant_thread_mut(AssistantDockTab::Ask).title = "First draft".into();
         workspace.update(ProjectMessage::NewAssistantConversation(
             AssistantDockTab::Ask,
         ));
@@ -8773,7 +9256,24 @@ mod tests {
         simulator
             .click(HarnessTarget::AssistantConversationPicker.id())
             .unwrap();
-        simulator.click("New conversation").unwrap();
+        let messages = simulator.into_messages().collect::<Vec<_>>();
+        apply_project_messages(&mut workspace, messages);
+        assert!(
+            workspace
+                .assistant_thread(AssistantDockTab::Check)
+                .unwrap()
+                .list_open
+        );
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(320.0, 600.0),
+            assistant_thread_surface(
+                &workspace,
+                ParchMintTheme::new(ResolvedAppearance::Light),
+                false,
+            ),
+        );
+        simulator.click("First draft").unwrap();
         let messages = simulator.into_messages().collect::<Vec<_>>();
         assert!(messages.iter().any(|message| matches!(message,
             ProjectSurfaceMessage::Project(ProjectMessage::SelectAssistantConversation { tab: AssistantDockTab::Check, id }) if *id == ask_id
@@ -8947,6 +9447,51 @@ mod tests {
     }
 
     #[test]
+    fn research_import_preview_can_switch_to_ask_without_losing_its_draft() {
+        let mut workspace = ProjectWorkspace::from_fixture(ProjectFixture::Explorer);
+        workspace.update(ProjectMessage::SelectAssistantTab(
+            AssistantDockTab::Research,
+        ));
+        workspace.update(ProjectMessage::BeginManualResearchImport);
+        workspace.update(ProjectMessage::SetResearchImportTitle(
+            "Archive original".into(),
+        ));
+        let theme = ParchMintTheme::new(ResolvedAppearance::Light);
+        {
+            let mut simulator = Simulator::with_size(
+                Settings::default(),
+                Size::new(320.0, 600.0),
+                assistant_thread_surface(&workspace, theme, true),
+            );
+            assert!(simulator.find("Add source").is_ok());
+            assert!(simulator.find(HarnessTarget::AssistantMode.id()).is_ok());
+        }
+        workspace.update(ProjectMessage::SelectAssistantTab(AssistantDockTab::Ask));
+        {
+            let mut simulator = Simulator::with_size(
+                Settings::default(),
+                Size::new(320.0, 600.0),
+                assistant_thread_surface(&workspace, theme, true),
+            );
+            assert!(simulator.find("Add source").is_err());
+            assert!(simulator.find(HarnessTarget::AssistantDraft.id()).is_ok());
+        }
+        assert_eq!(
+            workspace.research_import().unwrap().title,
+            "Archive original"
+        );
+        workspace.update(ProjectMessage::SelectAssistantTab(
+            AssistantDockTab::Research,
+        ));
+        let mut simulator = Simulator::with_size(
+            Settings::default(),
+            Size::new(320.0, 600.0),
+            assistant_thread_surface(&workspace, theme, true),
+        );
+        assert!(simulator.find("Archive original").is_ok());
+    }
+
+    #[test]
     fn research_preview_has_no_save_action_before_citations_are_validated() {
         use crate::project_workspace::AssistantPending;
         use std::sync::{Arc, atomic::AtomicBool};
@@ -8978,7 +9523,271 @@ mod tests {
             ),
         );
         assert!(simulator.find("Provisional research text").is_ok());
-        assert!(simulator.find("Save to Research…").is_err());
+        assert!(simulator.find("Save note…").is_err());
+    }
+
+    #[test]
+    fn assistant_mounts_recent_twenty_and_loads_earlier_without_changing_turn_identity() {
+        use crate::project_workspace::AssistantTurn;
+        let tab = AssistantDockTab::Research;
+        let theme = ParchMintTheme::new(ResolvedAppearance::Light);
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        workspace.update(ProjectMessage::SelectAssistantTab(tab));
+        let thread = workspace.assistant_thread_mut(tab);
+        let conversation_id = thread.id.clone();
+        thread.pinned_context.insert("chapter-one".into());
+        thread.draft = "Keep my draft".into();
+        thread.draft_editor = text_editor::Content::with_text(&thread.draft);
+        for index in 0..100 {
+            thread.turns.push(AssistantTurn {
+                mode: tab,
+                question: format!("Prompt {index:03}"),
+                result: parchmint_ui_api::AssistantWorkflowResult {
+                    response: parchmint_assistant_api::AssistantResponse {
+                        text: format!("Reply {index:03}"),
+                        project_citations: Vec::new(),
+                        unverified_project_citations: Vec::new(),
+                        web_citations: Vec::new(),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                    },
+                    check_report: None,
+                    check_report_invalid: false,
+                    context: Vec::new(),
+                    context_truncated: false,
+                    context_warnings: Vec::new(),
+                    estimated_cost_micros: None,
+                    estimated_period_total_micros: None,
+                    usage_warning: None,
+                    web_retrieved_at_unix_seconds: None,
+                    provider_binding: "fixture".into(),
+                    notes_derived: false,
+                    history_document_ids: None,
+                    edit_proposal_target: None,
+                },
+            });
+        }
+        assert_eq!(thread.visible_turn_start(), 80);
+        // Keep a real production widget tree across page changes. Index-based
+        // columns used to discard all existing response caches on each prepend.
+        {
+            use iced::advanced::{renderer::Headless, widget::Tree};
+            crate::visual_verification::load_test_fonts();
+            let settings = crate::visual_verification::visual_settings();
+            let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                settings.default_font,
+                settings.default_text_size,
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+            let mut tree = Tree::empty();
+            let mut layout_history = |workspace: &ProjectWorkspace| {
+                let mut view: Element<'_, _> =
+                    assistant_thread_surface(workspace, theme, true).into();
+                tree.diff(&view);
+                view.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &iced::advanced::layout::Limits::new(
+                        iced::Size::ZERO,
+                        iced::Size::new(360.0, 600.0),
+                    ),
+                );
+            };
+            let before = crate::assistant_markdown::parsed_reply_count();
+            layout_history(&workspace);
+            let cold = crate::assistant_markdown::parsed_reply_count();
+            assert_eq!(cold - before, 20);
+            workspace.update(ProjectMessage::ShowEarlierAssistantTurns {
+                conversation_id: conversation_id.clone(),
+            });
+            layout_history(&workspace);
+            assert_eq!(
+                crate::assistant_markdown::parsed_reply_count() - cold,
+                20,
+                "revealing twenty earlier replies must not reparse the twenty already mounted"
+            );
+            let mut next = workspace.assistant_thread(tab).unwrap().turns[0].clone();
+            next.question = "New question".into();
+            next.result.response.text = "A new response after sliding the mounted window.".into();
+            workspace.assistant_thread_mut(tab).append_turn(next);
+            let before = crate::assistant_markdown::parsed_reply_count();
+            layout_history(&workspace);
+            assert_eq!(
+                crate::assistant_markdown::parsed_reply_count() - before,
+                1,
+                "a new completed reply must reuse the remaining mounted reply caches"
+            );
+            let thread = workspace.assistant_thread_mut(tab);
+            thread.turns.pop();
+            thread.presentation_turn_limit = 20;
+        }
+        // A tall viewport lets the test click both ends of the mounted page;
+        // the assertions count constructed reply widgets, not just visibility.
+        let mut view = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 10000.0),
+            assistant_thread_surface(&workspace, theme, true),
+        );
+        for index in 0..100 {
+            assert_eq!(
+                view.find(format!("Reply {index:03}").as_str()).is_ok(),
+                index >= 80
+            );
+        }
+        view.click(HarnessTarget::AssistantSaveNote(99).id())
+            .unwrap();
+        assert!(view.into_messages().any(|message| matches!(
+            message,
+            ProjectSurfaceMessage::Project(ProjectMessage::BeginResearchImport { turn: 99, .. })
+        )));
+        let mut scrolling = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 600.0),
+            assistant_thread_surface(&workspace, theme, true),
+        );
+        scrolling.point_at(iced::Point::new(160.0, 180.0));
+        let now = std::time::Instant::now();
+        crate::scroll_gate::without_momentum(|| {
+            scrolling.simulate([
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                iced::Event::Window(iced::window::Event::Resized(Size::new(360.0, 600.0))),
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                    delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 10000.0 },
+                }),
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                    delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 10000.0 },
+                }),
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+            ]);
+        });
+        let automatic = scrolling.into_messages().collect::<Vec<_>>();
+        assert_eq!(
+            automatic
+                .iter()
+                .filter(|message| matches!(
+                    message,
+                    ProjectSurfaceMessage::Project(
+                        ProjectMessage::ScrollEarlierAssistantTurns { .. }
+                    )
+                ))
+                .count(),
+            1,
+            "opening/resizing do not fetch and a wheel burst fetches exactly one page"
+        );
+        assert!(
+            automatic.iter().any(|message| matches!(message, ProjectSurfaceMessage::Project(ProjectMessage::ScrollEarlierAssistantTurns { conversation_id: id, rendered_limit: 20, .. }) if id == &conversation_id))
+        );
+        let mut view = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 10000.0),
+            assistant_thread_surface(&workspace, theme, true),
+        );
+        view.click("Load earlier 20").unwrap();
+        let messages = view.into_messages().collect();
+        apply_project_messages(&mut workspace, messages);
+        apply_project_messages(&mut workspace, automatic);
+        assert_eq!(
+            workspace
+                .assistant_thread(tab)
+                .unwrap()
+                .visible_turn_start(),
+            60,
+            "a delayed scroll request from the previous mounted window cannot fetch twice"
+        );
+        let mut view = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 10000.0),
+            assistant_thread_surface(&workspace, theme, true),
+        );
+        for index in 0..100 {
+            assert_eq!(
+                view.find(format!("Reply {index:03}").as_str()).is_ok(),
+                index >= 60
+            );
+        }
+        view.click(HarnessTarget::AssistantSaveNote(60).id())
+            .unwrap();
+        assert!(view.into_messages().any(|message| matches!(
+            message,
+            ProjectSurfaceMessage::Project(ProjectMessage::BeginResearchImport { turn: 60, .. })
+        )));
+        assert_eq!(workspace.assistant_thread(tab).unwrap().turns.len(), 100);
+        workspace.update(ProjectMessage::NewAssistantConversation(tab));
+        assert_eq!(
+            workspace
+                .assistant_thread(tab)
+                .unwrap()
+                .presentation_turn_limit,
+            20
+        );
+        workspace.update(ProjectMessage::SelectAssistantConversation {
+            tab,
+            id: conversation_id,
+        });
+        let thread = workspace.assistant_thread(tab).unwrap();
+        assert_eq!(thread.visible_turn_start(), 60);
+        assert_eq!(thread.draft, "Keep my draft");
+        assert!(thread.pinned_context.contains("chapter-one"));
+        let saved = workspace.assistant_conversation_snapshot();
+        assert_eq!(
+            saved
+                .threads
+                .iter()
+                .find(|thread| thread.active)
+                .unwrap()
+                .turns
+                .len(),
+            100
+        );
+        let mut reopened = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        reopened.restore_assistant_conversations(saved).unwrap();
+        assert_eq!(
+            reopened.assistant_thread(tab).unwrap().visible_turn_start(),
+            80,
+            "presentation expansion is local to this session; saved history remains complete"
+        );
+        let id = reopened.assistant_thread(tab).unwrap().id.clone();
+        reopened.update(ProjectMessage::SetAssistantHistoryAway {
+            conversation_id: id.clone(),
+            scroll_request: 0,
+            away: true,
+        });
+        let next = reopened.assistant_thread(tab).unwrap().turns[0].clone();
+        reopened.assistant_thread_mut(tab).append_turn(next);
+        assert_eq!(
+            reopened.assistant_thread(tab).unwrap().visible_turn_start(),
+            80,
+            "an incoming reply must not evict the first mounted reply while reading history"
+        );
+        reopened.update(ProjectMessage::JumpToLatestAssistant {
+            conversation_id: id.clone(),
+        });
+        let limit = reopened
+            .assistant_thread(tab)
+            .unwrap()
+            .presentation_turn_limit;
+        reopened.update(ProjectMessage::SetAssistantHistoryAway {
+            conversation_id: id.clone(),
+            scroll_request: 0,
+            away: true,
+        });
+        reopened.update(ProjectMessage::ScrollEarlierAssistantTurns {
+            conversation_id: id,
+            rendered_limit: limit,
+            scroll_request: 0,
+        });
+        let thread = reopened.assistant_thread(tab).unwrap();
+        assert!(
+            !thread.history_away_from_latest,
+            "a stale viewport cannot undo a jump"
+        );
+        assert_eq!(
+            thread.presentation_turn_limit, limit,
+            "old wheel events cannot reveal more after a jump"
+        );
+        assert_eq!(thread.draft, "Keep my draft");
     }
 
     #[test]
@@ -9022,6 +9831,7 @@ mod tests {
                     web_retrieved_at_unix_seconds: None,
                     provider_binding: "fixture".into(),
                     notes_derived: false,
+                    history_document_ids: None,
                     edit_proposal_target: None,
                 },
             });
@@ -9044,6 +9854,9 @@ mod tests {
                 ProjectMessage::ToggleAssistantContext { tab, turn: 0 }
             )]
         );
+        workspace.assistant_thread_mut(tab).turns[0]
+            .result
+            .usage_warning = Some("No cost estimate or local spending limit.".into());
         workspace.update(ProjectMessage::ToggleAssistantContext { tab, turn: 0 });
         let mut expanded = Simulator::with_size(
             Settings::default(),
@@ -9060,7 +9873,48 @@ mod tests {
                 .find("Keep the light burning through the night.")
                 .is_ok()
         );
+        assert!(
+            expanded
+                .find("No cost estimate or local spending limit.")
+                .is_err(),
+            "old chats must not revive routine cost filler when context is expanded"
+        );
         expanded.click("Hide context").unwrap();
+        let messages = expanded.into_messages().collect();
+        apply_project_messages(&mut workspace, messages);
+        let warning = "archive.pdf: this source format is not yet searchable.";
+        for without_sources in [false, true] {
+            let thread = workspace.assistant_thread_mut(tab);
+            thread.expanded_context.remove(&0);
+            thread.turns[0].result.context_warnings = vec![warning.into()];
+            if without_sources {
+                thread.turns[0].result.context.clear();
+            }
+            let label = if without_sources {
+                "Context incomplete"
+            } else {
+                "Context (1) · incomplete"
+            };
+            let mut view = Simulator::with_size(
+                Settings::default(),
+                Size::new(320.0, 600.0),
+                assistant_thread_surface(&workspace, theme, true),
+            );
+            assert!(
+                view.find(label).is_ok(),
+                "material source limitations must be apparent before expansion"
+            );
+            assert!(view.find(warning).is_err());
+            view.click(label).unwrap();
+            let messages = view.into_messages().collect();
+            apply_project_messages(&mut workspace, messages);
+            let mut view = Simulator::with_size(
+                Settings::default(),
+                Size::new(320.0, 600.0),
+                assistant_thread_surface(&workspace, theme, true),
+            );
+            assert!(view.find(warning).is_ok());
+        }
     }
 
     #[test]
@@ -9119,6 +9973,7 @@ mod tests {
                     web_retrieved_at_unix_seconds: None,
                     provider_binding: "fixture".into(),
                     notes_derived: false,
+                    history_document_ids: None,
                     edit_proposal_target: None,
                 },
             });
@@ -10104,6 +10959,7 @@ mod tests {
                 text("Editor").into(),
                 &layout,
                 [true; 3],
+                None,
             ),
         );
         let comment = simulator
@@ -10137,6 +10993,7 @@ mod tests {
                 text("Editor").into(),
                 &layout,
                 [true; 3],
+                None,
             ),
         );
         simulator
@@ -10166,6 +11023,7 @@ mod tests {
                 text("Editor").into(),
                 &layout,
                 [true; 3],
+                None,
             ),
         );
         assert!(simulator.find(HarnessTarget::CommentEdit.id()).is_err());
@@ -11750,5 +12608,301 @@ mod tests {
 
     fn id_string(bytes: &[u8; 16]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+#[cfg(test)]
+mod assistant_settings_contract_tests {
+    use super::*;
+    use iced::{Settings, Size};
+    use iced_test::Simulator;
+    use parchmint_preferences::{AssistantProvider, ResolvedAppearance};
+
+    #[test]
+    fn system_prompt_settings_offer_full_editor_mode_choice_and_staged_restore() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        let settings = workspace.assistant_settings_mut();
+        settings.profile.provider = AssistantProvider::OpenAiCompatible;
+        settings.profile.authentication = parchmint_preferences::AssistantAuthentication::None;
+        settings.profile.ask_system_prompt = Some("My complete Ask prompt".into());
+        workspace.update(ProjectMessage::ToggleAssistantSystemPrompt);
+        let mut surface = Simulator::with_size(
+            Settings::default(),
+            Size::new(440.0, 1600.0),
+            settings_content(
+                &workspace,
+                SettingsCategory::AiAssistant,
+                ParchMintTheme::new(ResolvedAppearance::Light),
+                false,
+            ),
+        );
+        assert!(
+            surface
+                .find(HarnessTarget::AssistantSystemPrompt.id())
+                .is_ok()
+        );
+        assert!(surface.find("Ask system prompt").is_ok());
+        surface.click("Research").unwrap();
+        surface.click("Restore default").unwrap();
+        let messages = surface.into_messages().collect::<Vec<_>>();
+        assert!(messages.contains(&ProjectSurfaceMessage::Project(
+            ProjectMessage::SelectAssistantSystemPrompt(
+                parchmint_assistant_api::AssistantMode::Research
+            )
+        )));
+        assert!(messages.contains(&ProjectSurfaceMessage::Project(
+            ProjectMessage::RestoreAssistantSystemPrompt
+        )));
+        assert!(!messages.contains(&ProjectSurfaceMessage::Project(
+            ProjectMessage::SaveAssistantSettings
+        )));
+    }
+
+    #[test]
+    fn chat_model_picker_uses_saved_model_while_settings_draft_remains_unsaved() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        let settings = workspace.assistant_settings_mut();
+        settings.saved_profile.model = "saved-chat-model".into();
+        settings.profile.model = "unsaved-settings-model".into();
+        settings.dirty = true;
+        settings.models = vec!["available-chat-model".into()];
+        settings.models_profile = Some(settings.saved_profile.clone());
+        let theme = ParchMintTheme::new(ResolvedAppearance::Light);
+        let mut chat = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 500.0),
+            assistant_model_picker(&workspace, theme, false),
+        );
+        assert!(chat.find("saved-chat-model").is_ok());
+        assert!(chat.find("unsaved-settings-model").is_err());
+        chat.click(HarnessTarget::AssistantModelPicker.id())
+            .unwrap();
+        chat.click("available-chat-model").unwrap();
+        let messages = chat.into_messages().collect::<Vec<_>>();
+        assert!(messages.contains(&ProjectSurfaceMessage::Project(
+            ProjectMessage::SetAssistantModelPickerOpen(true),
+        )));
+        assert!(messages.contains(&ProjectSurfaceMessage::Project(
+            ProjectMessage::ChooseAssistantModel("available-chat-model".into()),
+        )));
+        assert!(!messages.iter().any(|message| matches!(
+            message,
+            ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModel(_))
+        )));
+
+        let mut draft = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 500.0),
+            assistant_model_picker(&workspace, theme, true),
+        );
+        assert!(draft.find("unsaved-settings-model").is_ok());
+        assert!(draft.find("saved-chat-model").is_err());
+        draft
+            .click(HarnessTarget::AssistantModelPicker.id())
+            .unwrap();
+        assert!(draft.find("available-chat-model").is_err());
+        assert!(draft.into_messages().any(|message| message
+            == ProjectSurfaceMessage::Project(
+                ProjectMessage::SetAssistantSettingsModelPickerOpen(true)
+            )));
+    }
+
+    #[test]
+    fn clean_settings_model_selection_is_staged_until_save() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        let settings = workspace.assistant_settings_mut();
+        settings.models = vec!["settings-choice".into()];
+        settings.models_profile = Some(settings.profile.clone());
+        assert!(!settings.dirty);
+        let mut surface = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 500.0),
+            assistant_model_picker(
+                &workspace,
+                ParchMintTheme::new(ResolvedAppearance::Light),
+                true,
+            ),
+        );
+        surface
+            .click(HarnessTarget::AssistantModelPicker.id())
+            .unwrap();
+        surface.click("settings-choice").unwrap();
+        assert!(surface.into_messages().any(|message| message
+            == ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModel(
+                "settings-choice".into()
+            ))));
+    }
+
+    #[test]
+    fn session_key_status_does_not_imply_persistent_storage() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        let settings = workspace.assistant_settings_mut();
+        settings.saved_profile.credential_reference = Some("session_saved".into());
+        settings.saved_profile.credential_binding = Some("saved-provider-binding".into());
+        settings.profile = settings.saved_profile.clone();
+        let mut surface = Simulator::with_size(
+            Settings::default(),
+            Size::new(900.0, 1000.0),
+            settings_content(
+                &workspace,
+                SettingsCategory::AiAssistant,
+                ParchMintTheme::new(ResolvedAppearance::Light),
+                false,
+            ),
+        );
+        assert!(surface.find("✓ API key saved for this session").is_ok());
+        assert!(surface.find("✓ API key saved").is_err());
+        assert!(surface.find("No API key saved").is_err());
+    }
+
+    #[test]
+    fn model_selection_keeps_unsaved_key_draft_and_catalog_for_next_choice() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        let settings = workspace.assistant_settings_mut();
+        settings.models = vec!["chat-model-b".into(), "chat-model-a".into()];
+        settings.models_profile = Some(settings.profile.clone());
+        let saved = settings.saved_profile.clone();
+        workspace.update(ProjectMessage::SetAssistantKey(
+            crate::AssistantSecretDraft::new("unsaved-key".into()),
+        ));
+        assert_eq!(workspace.assistant_settings().profile, saved);
+        let mut surface = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 500.0),
+            assistant_model_picker(
+                &workspace,
+                ParchMintTheme::new(ResolvedAppearance::Light),
+                true,
+            ),
+        );
+        surface
+            .click(HarnessTarget::AssistantModelPicker.id())
+            .unwrap();
+        surface.click("chat-model-a").unwrap();
+        let messages = surface.into_messages().collect::<Vec<_>>();
+        assert!(messages.contains(&ProjectSurfaceMessage::Project(
+            ProjectMessage::SetAssistantModel("chat-model-a".into()),
+        )));
+        assert!(!messages.iter().any(|message| matches!(
+            message,
+            ProjectSurfaceMessage::Project(ProjectMessage::ChooseAssistantModel(_))
+        )));
+        for message in messages {
+            if let ProjectSurfaceMessage::Project(message) = message {
+                workspace.update(message);
+            }
+        }
+        let settings = workspace.assistant_settings();
+        assert_eq!(settings.profile.model, "chat-model-a");
+        assert_eq!(settings.models_profile.as_ref(), Some(&settings.profile));
+        assert_eq!(
+            settings.models.first().map(String::as_str),
+            Some("chat-model-a")
+        );
+        assert_eq!(settings.saved_profile, saved);
+        assert_eq!(settings.key.expose(), "unsaved-key");
+        assert!(settings.dirty);
+    }
+
+    #[test]
+    fn model_selection_without_settings_edits_requests_immediate_save() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        workspace.assistant_settings_mut().models = vec!["chat-choice".into()];
+        workspace.assistant_settings_mut().models_profile =
+            Some(workspace.assistant_settings().saved_profile.clone());
+        let mut surface = Simulator::with_size(
+            Settings::default(),
+            Size::new(360.0, 500.0),
+            assistant_model_picker(
+                &workspace,
+                ParchMintTheme::new(ResolvedAppearance::Light),
+                false,
+            ),
+        );
+        surface
+            .click(HarnessTarget::AssistantModelPicker.id())
+            .unwrap();
+        surface.click("chat-choice").unwrap();
+        assert!(surface.into_messages().any(|message| message
+            == ProjectSurfaceMessage::Project(ProjectMessage::ChooseAssistantModel(
+                "chat-choice".into(),
+            ))));
+    }
+
+    #[test]
+    fn changing_provider_does_not_rebind_the_old_model_catalog() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        let settings = workspace.assistant_settings_mut();
+        let catalog_profile = settings.profile.clone();
+        settings.models_profile = Some(catalog_profile.clone());
+        workspace.update(ProjectMessage::SetAssistantProvider(
+            AssistantProvider::Anthropic,
+        ));
+        workspace.update(ProjectMessage::SetAssistantModel("claude-choice".into()));
+        let settings = workspace.assistant_settings();
+        assert_eq!(settings.models_profile.as_ref(), Some(&catalog_profile));
+        assert_ne!(settings.models_profile.as_ref(), Some(&settings.profile));
+    }
+
+    #[test]
+    fn saved_key_status_is_bound_to_provider_and_compatible_endpoint() {
+        for (saved_provider, saved_endpoint, draft_provider, draft_endpoint, saved) in [
+            (
+                AssistantProvider::OpenAi,
+                "",
+                AssistantProvider::OpenAi,
+                "",
+                true,
+            ),
+            (
+                AssistantProvider::OpenAi,
+                "",
+                AssistantProvider::Anthropic,
+                "",
+                false,
+            ),
+            (
+                AssistantProvider::OpenAiCompatible,
+                "http://localhost:8080/v1",
+                AssistantProvider::OpenAiCompatible,
+                "http://localhost:8080/v1",
+                true,
+            ),
+            (
+                AssistantProvider::OpenAiCompatible,
+                "http://localhost:8080/v1",
+                AssistantProvider::OpenAiCompatible,
+                "http://localhost:9090/v1",
+                false,
+            ),
+        ] {
+            let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+            let settings = workspace.assistant_settings_mut();
+            settings.saved_profile.provider = saved_provider;
+            settings.saved_profile.endpoint = saved_endpoint.into();
+            settings.saved_profile.credential_reference = Some("os_saved".into());
+            settings.saved_profile.credential_binding = Some("saved-provider-binding".into());
+            settings.profile = settings.saved_profile.clone();
+            settings.profile.provider = draft_provider;
+            settings.profile.endpoint = draft_endpoint.into();
+            let mut surface = Simulator::with_size(
+                Settings::default(),
+                Size::new(900.0, 1000.0),
+                settings_content(
+                    &workspace,
+                    SettingsCategory::AiAssistant,
+                    ParchMintTheme::new(ResolvedAppearance::Light),
+                    false,
+                ),
+            );
+            assert_eq!(surface.find("✓ API key saved").is_ok(), saved);
+            assert_eq!(surface.find("No API key saved").is_ok(), !saved);
+            assert!(surface.find("Default model").is_ok());
+            assert!(
+                surface
+                    .find(HarnessTarget::AssistantModelPicker.id())
+                    .is_ok()
+            );
+        }
     }
 }

@@ -335,21 +335,47 @@ fn checked_reads_reject_a_symlink_or_reparse_escape() {
         .expect("project root should be created");
     fs::create_dir(project_path.join("manuscript")).expect("document directory should be created");
 
-    if let Err(error) = symlink_file(&outside, &project_path.join("manuscript/escape.html")) {
-        if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
-            drop(lease);
-            return;
+    let relative = match symlink_file(&outside, &project_path.join("manuscript/escape.html")) {
+        Ok(()) => "manuscript/escape.html",
+        #[cfg(windows)]
+        Err(error) if common::symlink_privilege_missing(&error) => {
+            let external = parent.join("external");
+            fs::create_dir(&external).unwrap();
+            fs::rename(&outside, external.join("escape.html")).unwrap();
+            common::junction(&external, &project_path.join("linked")).unwrap();
+            "linked/escape.html"
         }
-        panic!("test symlink should be created: {error}");
-    }
+        Err(error) => panic!("test symlink should be created: {error}"),
+    };
 
-    let escaped = CanonicalRelativePath::parse("manuscript/escape.html")
-        .expect("the lexical path itself is canonical");
+    let escaped =
+        CanonicalRelativePath::parse(relative).expect("the lexical path itself is canonical");
     assert!(matches!(
         files.read(&root, &escaped),
         Err(FsError::UnsafePath { .. })
     ));
     drop(lease);
+}
+
+#[test]
+fn acquiring_a_project_rejects_a_linked_lock_file() {
+    let parent = TestDir::new("linked-lock");
+    let project = parent.join("novel");
+    let files = NativeProjectFileSystem::new();
+    let (_, lease) = files
+        .create_root(UntrustedProjectPath::new(&project))
+        .unwrap();
+    drop(lease);
+    let lock = project.join(".parchmint/write.lock");
+    fs::remove_file(&lock).unwrap();
+    let outside = parent.join("unrelated");
+    fs::write(&outside, b"existing file").unwrap();
+    fs::hard_link(&outside, &lock).expect("create hard-linked lock file");
+    assert!(matches!(
+        files.acquire(UntrustedProjectPath::new(&project)),
+        Err(FsError::UnsafePath { .. })
+    ));
+    assert_eq!(fs::read(outside).unwrap(), b"existing file");
 }
 
 #[cfg(unix)]

@@ -147,6 +147,7 @@ pub(crate) enum EditorCenterMessage {
         action: text_editor::Action,
     },
     BeginComment,
+    AttachAssistantSelection(EditorPane),
     HierarchyDropTarget(EditorPane),
     ClearHierarchyDropTarget(EditorPane),
     Workspace(EditorMessage),
@@ -179,6 +180,7 @@ impl EditorCenterMessage {
             | Self::NewTab(_)
             | Self::OpenDocumentContext { .. }
             | Self::BeginComment
+            | Self::AttachAssistantSelection(_)
             | Self::HierarchyDropTarget(_)
             | Self::ClearHierarchyDropTarget(_) => Vec::new(),
             Self::Workspace(message) => vec![message.clone()],
@@ -1095,16 +1097,29 @@ fn editor_pane_surface<'a>(
             .and_then(EditorPaneSlot::host)
             .and_then(|host| {
                 host.selection_anchor().map(|mut anchor| {
-                    anchor.x = anchor.x.min((host.viewport().width - 84.0).max(4.0));
+                    anchor.x = anchor.x.min((host.viewport().width - 120.0).max(4.0));
                     anchor
                 })
             }) {
         let actions = row![
             harness_target::target(
+                HarnessTarget::AttachAssistantSelection,
+                toolbar_tooltip(
+                    toolbar_button(
+                        icon_sized(Icon::Conversations, 18),
+                        EditorCenterMessage::AttachAssistantSelection(pane),
+                        false,
+                        theme
+                    ),
+                    "Attach selection to assistant",
+                    theme
+                )
+            ),
+            harness_target::target(
                 HarnessTarget::AddComment,
                 toolbar_tooltip(
                     toolbar_button(
-                        row![icon_sized(Icon::Comment, 18), text("+").size(12)].spacing(0),
+                        icon_sized(Icon::AddNote, 18),
                         EditorCenterMessage::BeginComment,
                         false,
                         theme
@@ -2428,6 +2443,7 @@ mod tests {
                 | EditorCenterMessage::NewTab(_)
                 | EditorCenterMessage::OpenDocumentContext { .. }
                 | EditorCenterMessage::BeginComment
+                | EditorCenterMessage::AttachAssistantSelection(_)
                 | EditorCenterMessage::ChooseSpellingAction(_)
                 | EditorCenterMessage::DismissSpellingMenu) => {
                     panic!(

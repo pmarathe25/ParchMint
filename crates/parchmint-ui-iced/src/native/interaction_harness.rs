@@ -328,6 +328,8 @@ pub struct NativeDesktopHarness {
     defer_next_assistant: bool,
     defer_next_pending: bool,
     deferred_tasks: VecDeque<iced::futures::stream::BoxStream<'static, runtime::Action<Message>>>,
+    #[cfg(test)]
+    clipboard_write: Option<String>,
 }
 
 impl NativeDesktopHarness {
@@ -348,6 +350,8 @@ impl NativeDesktopHarness {
             defer_next_assistant: false,
             defer_next_pending: false,
             deferred_tasks: VecDeque::new(),
+            #[cfg(test)]
+            clipboard_write: None,
         };
         harness.run_task(task)?;
         Ok(harness)
@@ -355,6 +359,16 @@ impl NativeDesktopHarness {
 
     pub fn trace(&self) -> &[HarnessTraceEntry] {
         &self.trace
+    }
+
+    /// Drive the configured local remote probe and deliver its status tick.
+    pub fn probe_github(&mut self, window: HarnessWindow) -> Result<(), HarnessError> {
+        let id = self.window_id(window)?;
+        self.record(window, "probe GitHub test remote".to_owned());
+        self.desktop
+            .probe_github_for_tests(id)
+            .map_err(HarnessError::new)?;
+        self.route_messages([Message::GitHubStatusTick])
     }
 
     /// Runs service work but holds its messages so tests can deliver more input
@@ -2984,11 +2998,21 @@ impl NativeDesktopHarness {
         }
     }
 
-    fn handle_clipboard_action(&self, action: runtime::clipboard::Action) {
+    #[cfg(test)]
+    pub(super) fn take_clipboard_write(&mut self) -> Option<String> {
+        self.clipboard_write.take()
+    }
+
+    fn handle_clipboard_action(&mut self, action: runtime::clipboard::Action) {
         match action {
             runtime::clipboard::Action::Read { channel, .. } => {
                 let _ = channel.send(None);
             }
+            #[cfg(test)]
+            runtime::clipboard::Action::Write { contents, .. } => {
+                self.clipboard_write = Some(contents);
+            }
+            #[cfg(not(test))]
             runtime::clipboard::Action::Write { .. } => {}
         }
     }

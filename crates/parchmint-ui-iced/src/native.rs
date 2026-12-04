@@ -1,5 +1,6 @@
 //! Native Iced event-loop integration for the desktop executable.
 
+mod github_workflow;
 #[cfg(feature = "interaction-harness")]
 mod interaction_harness;
 pub(crate) mod worker_pool;
@@ -187,6 +188,7 @@ fn runtime_event(event: Event, status: event::Status, window: window::Id) -> Opt
                 | Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 | Event::Mouse(mouse::Event::CursorLeft)
                 | Event::Window(window::Event::Resized(_))
+                | Event::Window(window::Event::Focused)
                 | Event::Window(window::Event::Unfocused)
         ))
     .then_some(Message::RuntimeEvent {
@@ -442,6 +444,63 @@ pub enum NativeProjectOpenResult {
 
 /// Desktop lifecycle callbacks invoked by native window interactions.
 pub trait NativeDesktopCallbacks: Send + Sync {
+    fn github_available(&self) -> bool {
+        false
+    }
+
+    fn github_repositories(&self) -> Result<parchmint_ui_api::GitHubRepositoryList, String> {
+        Err("GitHub is unavailable".into())
+    }
+
+    fn begin_github_authorization(
+        &self,
+    ) -> Result<parchmint_ui_api::GitHubDeviceAuthorization, String> {
+        Err("GitHub authorization is unavailable".into())
+    }
+
+    fn finish_github_authorization(
+        &self,
+        _authorization: &parchmint_ui_api::GitHubDeviceAuthorization,
+        _cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        Err("GitHub authorization is unavailable".into())
+    }
+
+    fn open_github_link(&self, _window: WindowCapability, _url: String) -> Result<(), String> {
+        Err("Opening GitHub in your browser is unavailable".into())
+    }
+
+    fn github_creation_url(&self) -> Option<String> {
+        None
+    }
+
+    fn github_installation_url(&self) -> String {
+        "https://github.com/settings/installations".to_owned()
+    }
+
+    fn create_github_repository(
+        &self,
+        _name: String,
+    ) -> Result<parchmint_ui_api::GitHubRepository, String> {
+        Err("Creating a private repository from ParchMint is unavailable".into())
+    }
+
+    fn github_drafts(
+        &self,
+        _repository: parchmint_ui_api::GitHubRepositoryId,
+    ) -> Result<Vec<parchmint_ui_api::GitHubDraft>, String> {
+        Ok(Vec::new())
+    }
+
+    fn open_github_repository(
+        &self,
+        _repository: parchmint_ui_api::GitHubRepositoryId,
+        _destination: PathBuf,
+        _draft: Option<parchmint_history_api::CheckpointId>,
+    ) -> Result<NativeProjectOpenResult, String> {
+        Err("Opening from GitHub is unavailable".into())
+    }
+
     fn connect_chatgpt_plan(
         &self,
         _window: parchmint_platform_api::WindowCapability,
@@ -638,6 +697,12 @@ pub fn run_native_desktop(startup: NativeDesktopStartup) -> Result<(), NativeDes
         NativeDesktop::update,
         NativeDesktop::view,
     )
+    .settings(iced::Settings {
+        // Let the Windows compositor show the latest edit without an extra
+        // application-side vsync wait. WGPU negotiates a supported mode.
+        vsync: !cfg!(target_os = "windows"),
+        ..iced::Settings::default()
+    })
     .title(NativeDesktop::title)
     .theme(NativeDesktop::theme)
     .subscription(NativeDesktop::subscription)
@@ -713,6 +778,9 @@ pub fn run_native_desktop(startup: NativeDesktopStartup) -> Result<(), NativeDes
 
 #[derive(Debug, Clone)]
 enum Message {
+    GitHub(window::Id, github_workflow::Action),
+    GitHubFinished(window::Id, u64, github_workflow::JobResult),
+    GitHubStatusTick,
     Shortcut {
         window: window::Id,
         command: &'static str,
@@ -807,7 +875,7 @@ enum Message {
         edit_generation: u64,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
         profile: Option<parchmint_preferences::AssistantPreferences>,
-        result: Result<parchmint_preferences::AssistantPreferences, String>,
+        result: Box<Result<parchmint_preferences::AssistantPreferences, String>>,
     },
     AssistantSettingsFinished {
         window: window::Id,
@@ -819,6 +887,7 @@ enum Message {
     AssistantModelsFinished {
         window: window::Id,
         session: ProjectSessionCapability,
+        generation: u64,
         profile: parchmint_preferences::AssistantPreferences,
         result: Result<Vec<String>, String>,
     },
@@ -1304,6 +1373,7 @@ pub(crate) struct NativeDesktop {
     close_failures: BTreeMap<WindowCapability, String>,
     opening_project: bool,
     creating_project: bool,
+    github: github_workflow::Workflows,
     project_chooser: Option<window::Id>,
     status: Option<DesktopStatus>,
     callbacks: Arc<dyn NativeDesktopCallbacks>,
@@ -1382,6 +1452,178 @@ struct PendingAssistantNavigation {
     interaction_generation: u64,
 }
 
+/// Delay expensive full-history snapshots while typing, without postponing
+/// continuous typing indefinitely. Explicit persistence boundaries bypass this.
+#[derive(Default)]
+struct AssistantHistoryDebounce {
+    pending: bool,
+    first_edit: Option<Instant>,
+    deadline: Option<Instant>,
+}
+
+impl AssistantHistoryDebounce {
+    fn schedule(&mut self, now: Instant) {
+        self.pending = true;
+        let first = *self.first_edit.get_or_insert(now);
+        self.deadline =
+            Some((now + Duration::from_millis(300)).min(first + Duration::from_secs(2)));
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.pending && self.deadline.is_some_and(|deadline| deadline <= now)
+    }
+
+    fn queued(&mut self) {
+        *self = Self::default();
+    }
+
+    fn failed(&mut self) {
+        // Keep the unsaved marker for explicit retry, but do not spin a timer
+        // against a broken persistence service. The next edit starts a new burst.
+        self.pending = true;
+        self.first_edit = None;
+        self.deadline = None;
+    }
+
+    fn flush<T>(&mut self, queue: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let result = queue();
+        if result.is_ok() {
+            self.queued();
+        } else {
+            self.failed();
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod assistant_history_debounce_tests {
+    use super::{AssistantHistoryDebounce, Duration, Instant, ProjectMessage, ProjectWorkspace};
+    use crate::AssistantDockTab;
+
+    #[test]
+    fn hundred_typing_edits_take_one_snapshot_after_the_quiet_period() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        let tab = AssistantDockTab::Ask;
+        workspace.update(ProjectMessage::SelectAssistantTab(tab));
+        let conversation_id = workspace.assistant_thread(tab).unwrap().id.clone();
+        let mut debounce = AssistantHistoryDebounce::default();
+        let start = Instant::now();
+        let mut snapshots = Vec::new();
+        for edit in 0..100 {
+            let now = start + Duration::from_millis(edit * 10);
+            workspace.update(ProjectMessage::SetAssistantDraft {
+                tab,
+                conversation_id: conversation_id.clone(),
+                value: format!("Draft revision {edit}"),
+            });
+            debounce.schedule(now);
+            if debounce.due(now) {
+                debounce
+                    .flush(|| {
+                        snapshots.push(workspace.assistant_conversation_snapshot());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        assert!(snapshots.is_empty(), "typing must not clone full history");
+        assert!(!debounce.due(start + Duration::from_millis(1289)));
+        assert!(debounce.due(start + Duration::from_millis(1290)));
+        debounce
+            .flush(|| {
+                snapshots.push(workspace.assistant_conversation_snapshot());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert!(!debounce.pending);
+        assert_eq!(debounce.deadline, None, "idle windows must stop waking");
+        let mut reopened = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        reopened
+            .restore_assistant_conversations(snapshots.pop().unwrap())
+            .unwrap();
+        assert_eq!(
+            reopened.assistant_thread(tab).unwrap().draft,
+            "Draft revision 99"
+        );
+    }
+
+    #[test]
+    fn continuous_typing_snapshots_at_most_every_two_seconds() {
+        let start = Instant::now();
+        let mut debounce = AssistantHistoryDebounce::default();
+        let mut snapshots = 0;
+        for edit in 0..100 {
+            let now = start + Duration::from_millis(edit * 50);
+            debounce.schedule(now);
+            if debounce.due(now) {
+                debounce
+                    .flush(|| {
+                        snapshots += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        assert_eq!(snapshots, 2);
+        assert!(debounce.due(start + Duration::from_millis(5250)));
+        debounce
+            .flush(|| {
+                snapshots += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(snapshots, 3);
+        assert!(!debounce.due(start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn explicit_flush_bypasses_delay_and_failed_queue_retains_retryable_draft() {
+        let mut workspace = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        let tab = AssistantDockTab::Ask;
+        workspace.update(ProjectMessage::SelectAssistantTab(tab));
+        let conversation_id = workspace.assistant_thread(tab).unwrap().id.clone();
+        let start = Instant::now();
+        let mut debounce = AssistantHistoryDebounce::default();
+        workspace.update(ProjectMessage::SetAssistantDraft {
+            tab,
+            conversation_id,
+            value: "Latest draft before leaving".into(),
+        });
+        debounce.schedule(start);
+        assert!(!debounce.due(start));
+        assert!(
+            debounce
+                .flush::<()>(|| Err("disk unavailable".into()))
+                .is_err()
+        );
+        assert!(debounce.pending);
+        assert_eq!(
+            debounce.deadline, None,
+            "failure must not cause an idle retry loop"
+        );
+        // Send, conversation switching, and close use this same unconditional
+        // flush path, so a pending timer never hides the latest workspace state.
+        let snapshot = debounce
+            .flush(|| Ok(workspace.assistant_conversation_snapshot()))
+            .unwrap();
+        assert!(!debounce.pending);
+        assert_eq!(snapshot.threads[0].draft, "Latest draft before leaving");
+        let mut reopened = ProjectWorkspace::from_fixture(crate::ProjectFixture::Explorer);
+        reopened.restore_assistant_conversations(snapshot).unwrap();
+        assert_eq!(
+            reopened.assistant_thread(tab).unwrap().draft,
+            "Latest draft before leaving"
+        );
+        debounce.schedule(start + Duration::from_secs(10));
+        assert_eq!(
+            debounce.deadline,
+            Some(start + Duration::from_millis(10300))
+        );
+    }
+}
+
 struct NativeProjectState {
     project: NativeProjectWindow,
     shell: Shell,
@@ -1396,6 +1638,7 @@ struct NativeProjectState {
     /// Changes when the author supersedes a pending assistant navigation.
     assistant_interaction_generation: u64,
     pending_assistant_navigation: Option<PendingAssistantNavigation>,
+    assistant_history_debounce: AssistantHistoryDebounce,
     draft_initialization_succeeded: bool,
     draft_initialization_committed: bool,
     /// A created Explorer row must first be rendered before Iced can focus its
@@ -1465,6 +1708,7 @@ impl NativeProjectState {
         .flatten();
         persistence
             .into_iter()
+            .chain(self.assistant_history_debounce.deadline)
             .chain(self.pending_spellchecks.values().copied())
             .chain(
                 self.deferred_inspector_commits
@@ -2493,6 +2737,7 @@ impl NativeDesktop {
             close_failures: BTreeMap::new(),
             opening_project: false,
             creating_project: false,
+            github: github_workflow::Workflows::default(),
             project_chooser: None,
             status: capture_error
                 .clone()
@@ -2584,6 +2829,9 @@ impl NativeDesktop {
             if assistant.saved_profile != self.assistant_preferences {
                 let mut prior = assistant.saved_profile.clone();
                 prior.model = self.assistant_preferences.model.clone();
+                prior.ask_system_prompt = self.assistant_preferences.ask_system_prompt.clone();
+                prior.research_system_prompt =
+                    self.assistant_preferences.research_system_prompt.clone();
                 if prior == self.assistant_preferences
                     && assistant.models_profile.as_ref() == Some(&assistant.saved_profile)
                 {
@@ -2593,9 +2841,12 @@ impl NativeDesktop {
                     assistant.models_profile = None;
                     assistant.models_error = None;
                 }
+                assistant.saved_profile = self.assistant_preferences.clone();
             }
-            assistant.saved_profile = self.assistant_preferences.clone();
-            if !assistant.dirty && !assistant.busy {
+            if !assistant.dirty
+                && !assistant.busy
+                && assistant.profile != self.assistant_preferences
+            {
                 assistant.profile = self.assistant_preferences.clone();
                 assistant.budget_draft = format!(
                     "{}.{:02}",
@@ -2609,6 +2860,7 @@ impl NativeDesktop {
                 );
                 assistant.reset_draft = self.assistant_preferences.reset_day.to_string();
             }
+            assistant.sync_system_prompt_editor();
             // Sessions own per-document focus, but keyboard input has one
             // owner across documents. A newly mounted Research pane must not
             // leave the previous document's retained Canvas accepting keys.
@@ -2746,7 +2998,11 @@ impl NativeDesktop {
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::GitHub(window, action) => self.update_github(window, action),
+            Message::GitHubFinished(window, job, result) => self.finish_github(window, job, result),
+            Message::GitHubStatusTick => self.github_status_tick(),
             Message::WindowOpened(window) => {
+                self.request_github_probe(window);
                 if let Some(capture) = self
                     .capture
                     .as_mut()
@@ -3365,6 +3621,7 @@ impl NativeDesktop {
             Message::AssistantModelsFinished {
                 window,
                 session,
+                generation,
                 profile,
                 result,
             } => {
@@ -3375,22 +3632,12 @@ impl NativeDesktop {
                     return Task::none();
                 }
                 if let Some(workspace) = state.workspace.as_mut() {
-                    let settings = workspace.assistant_settings_mut();
-                    settings.models_loading = false;
-                    if settings.saved_profile == profile {
-                        match result {
-                            Ok(models) => {
-                                settings.models = models;
-                                settings.models_profile = Some(profile);
-                                settings.models_error = None;
-                            }
-                            Err(error) => {
-                                settings.models.clear();
-                                settings.models_profile = None;
-                                settings.models_error = Some(error);
-                            }
-                        }
-                    }
+                    workspace.assistant_settings_mut().finish_model_catalog(
+                        generation,
+                        &profile,
+                        result,
+                        Instant::now(),
+                    );
                 }
                 Task::none()
             }
@@ -3416,6 +3663,14 @@ impl NativeDesktop {
                         {
                             if settings.models_profile.as_ref() == Some(&expected) {
                                 settings.models_profile = Some(profile.clone());
+                                if let Some(index) = settings
+                                    .models
+                                    .iter()
+                                    .position(|model| model == &profile.model)
+                                {
+                                    let selected = settings.models.remove(index);
+                                    settings.models.insert(0, selected);
+                                }
                             }
                             settings.saved_profile = profile.clone();
                             if !settings.dirty {
@@ -3443,6 +3698,7 @@ impl NativeDesktop {
                 profile,
                 result,
             } => {
+                let result = *result;
                 let current = matches!(self.windows.get(&window), Some(NativeWindow::Project(state)) if state.project.session == session && state.workspace.as_ref().is_some_and(|workspace| workspace.assistant_settings().plan_cancel.as_ref().is_some_and(|token| Arc::ptr_eq(token, &cancelled))));
                 let owner_exists = matches!(self.windows.get(&window), Some(NativeWindow::Project(state)) if state.project.session == session);
                 // A superseded attempt cannot update its replacement. A closed
@@ -3624,8 +3880,6 @@ impl NativeDesktop {
                             target,
                             replacement: result.response.text,
                             usage_warning: result.usage_warning,
-                            estimated_cost_micros: result.estimated_cost_micros,
-                            estimated_period_total_micros: result.estimated_period_total_micros,
                         })
                     });
                     if let Some(thread) = state.workspace.as_mut().and_then(|workspace| {
@@ -3672,11 +3926,55 @@ impl NativeDesktop {
                         proposal = None;
                         result.response.text = "Note added.".to_owned();
                         result.response.tool_calls.clear();
-                    } else if !result.response.tool_calls.is_empty() {
+                    } else if result.response.tool_calls.iter().any(|call| {
+                        if call.name == "edit_research_document" {
+                            return pending.mode != crate::AssistantDockTab::Research
+                                || result.edit_proposal_target.as_ref().is_none_or(|target| {
+                                    let Some(arguments) = call.arguments.as_object() else { return true; };
+                                    let Some(source) = arguments.get("source_id").and_then(|value| value.as_str())
+                                        .and_then(|id| result.context.iter().find(|source| source.source_id == id)) else { return true; };
+                                    arguments.len() != 3
+                                        || source.section != parchmint_assistant_api::ProjectSection::Research
+                                        || source.original.is_some()
+                                        || source.document_id != stable_id_string(target.document.as_bytes())
+                                        || source.document_revision != target.revision
+                                        || source.text != target.original
+                                        || source.anchor.as_deref() != Some(format!("text:{}:{}", target.start, target.end).as_str())
+                                        || arguments.get("original").and_then(|value| value.as_str()) != Some(target.original.as_str())
+                                        || arguments.get("replacement").and_then(|value| value.as_str()).is_none_or(|replacement|
+                                            parchmint_assistant_core::edit_proposal::validate_replacement(replacement, &target.original).is_err())
+                                });
+                        }
+                        call.name != "open_document"
+                            || call.arguments.as_object().is_none_or(|arguments| {
+                                arguments.len() != 1
+                                    || arguments.get("source_id").and_then(|value| value.as_str())
+                                        .is_none_or(|source| !result.context.iter().any(|passage| passage.source_id == source))
+                            })
+                    }) {
                         return Err("The assistant requested an unauthorized action.".into());
                     }
                     Ok(result)
                 });
+                if let Ok(answer) = &result {
+                    let context_title = answer
+                        .context
+                        .iter()
+                        .find(|source| {
+                            source.section != parchmint_assistant_api::ProjectSection::Notes
+                        })
+                        .map(|source| source.title.as_str());
+                    state
+                        .workspace
+                        .as_mut()
+                        .expect("workspace remains open")
+                        .update_assistant_auto_title(
+                            &conversation_id,
+                            &pending.prompt,
+                            &answer.response.text,
+                            context_title,
+                        );
+                }
                 let Some(thread) = state
                     .workspace
                     .as_mut()
@@ -3688,11 +3986,8 @@ impl NativeDesktop {
                 thread.note_proposal = proposal;
                 match result {
                     Ok(result) => {
-                        if thread.draft == pending.prompt {
-                            thread.clear_draft();
-                        }
                         thread.forget_interrupted(&pending.prompt, pending.mode);
-                        thread.turns.push(crate::project_workspace::AssistantTurn {
+                        thread.append_turn(crate::project_workspace::AssistantTurn {
                             mode: pending.mode,
                             question: pending.prompt,
                             result,
@@ -5089,7 +5384,7 @@ impl NativeDesktop {
 
     fn view_content(&self, id: window::Id) -> Element<'_, Message> {
         let base: Element<'_, Message> = match self.windows.get(&id) {
-            Some(NativeWindow::Launcher) => self.launcher_view(),
+            Some(NativeWindow::Launcher) => self.launcher_view(id),
             Some(NativeWindow::Project(state)) => state.workspace.as_deref().map_or_else(
                 || {
                     legacy_project_surface(
@@ -5125,6 +5420,7 @@ impl NativeDesktop {
                             .map(String::as_str),
                         &state.notifications,
                         state.notification_drawer_open,
+                        self.github_status_label(id),
                     )
                 },
             ),
@@ -5132,6 +5428,9 @@ impl NativeDesktop {
                 .center(Length::Fill)
                 .into(),
         };
+        if let Some(panel) = self.github_panel(id) {
+            return stack![crate::focus::input_scope(base, false), panel].into();
+        }
         let base = if self.project_chooser == Some(id) {
             base.map(|message| match message {
                 Message::ProjectSurface {
@@ -5154,12 +5453,8 @@ impl NativeDesktop {
         }
         let theme = ParchMintTheme::new(self.appearance);
         if !self.creating_project {
-            let menu_button = |label: String, message| {
-                let symbol = match label.as_str() {
-                    "Create Project" => crate::icons::Icon::NewProject,
-                    "Open Project" => crate::icons::Icon::OpenProject,
-                    _ => crate::icons::Icon::Project,
-                };
+            use crate::icons::Icon;
+            let menu_button = |symbol, label: String, message| {
                 button(
                     row![
                         crate::icons::icon(symbol),
@@ -5183,10 +5478,43 @@ impl NativeDesktop {
                 })
             };
             let mut items = column![
-                menu_button("Create Project".into(), Message::ShowNewProject),
-                menu_button("Open Project".into(), Message::ChooseOpenProject),
+                menu_button(
+                    Icon::NewProject,
+                    "Create Project".into(),
+                    Message::ShowNewProject
+                ),
+                menu_button(
+                    Icon::OpenProject,
+                    "Open Project".into(),
+                    Message::ChooseOpenProject
+                ),
             ]
             .spacing(2);
+            if self.callbacks.github_available() {
+                use github_workflow::Action;
+                if let Some(status) = self.github_status(id) {
+                    items = items.push(
+                        if status == parchmint_ui_api::GitHubSyncStatus::Disconnected {
+                            menu_button(
+                                Icon::Link,
+                                "Connect GitHub".into(),
+                                Message::GitHub(id, Action::Connect),
+                            )
+                        } else {
+                            menu_button(
+                                Icon::Refresh,
+                                "GitHub Sync".into(),
+                                Message::GitHub(id, Action::Manage),
+                            )
+                        },
+                    );
+                }
+                items = items.push(menu_button(
+                    Icon::OpenProject,
+                    "Open from GitHub".into(),
+                    Message::GitHub(id, Action::Open),
+                ));
+            }
             if !self.launcher.recent_projects().is_empty() {
                 items = items.push(container(iced::widget::rule::horizontal(1)).padding([6, 10]));
                 items = items.push(
@@ -5200,6 +5528,7 @@ impl NativeDesktop {
                 for project in self.launcher.recent_projects() {
                     items = items.push(crate::stationary_tooltip::tooltip(
                         menu_button(
+                            Icon::Project,
                             project.name().to_owned(),
                             Message::OpenRecentProject(PathBuf::from(project.path())),
                         ),
@@ -5275,7 +5604,8 @@ impl NativeDesktop {
                     self.creating_project,
                     self.opening_project,
                     self.status.as_deref().map(str::to_owned),
-                    true
+                    true,
+                    None
                 ),
             ]
             .spacing(12),
@@ -5332,6 +5662,14 @@ impl NativeDesktop {
             window::close_requests().map(Message::CloseRequested),
             event::listen_with(runtime_event),
         ];
+        if self.windows.keys().any(|id| {
+            self.github_status(*id)
+                .is_some_and(|status| status != parchmint_ui_api::GitHubSyncStatus::Disconnected)
+        }) {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(750)).map(|_| Message::GitHubStatusTick),
+            );
+        }
         if let Some(deadline) = self
             .windows
             .values()
@@ -5393,7 +5731,7 @@ impl NativeDesktop {
     }
 
     fn application_errors(&self) -> BTreeMap<String, String> {
-        let mut errors = BTreeMap::new();
+        let mut errors = self.github_application_errors();
         if let Some(DesktopStatus::Error(message)) = &self.status {
             errors.insert("status".to_owned(), message.clone());
         }
@@ -5629,7 +5967,7 @@ impl NativeDesktop {
     }
 
     fn activate_shortcut(&mut self, id: window::Id, command: &str) -> Task<Message> {
-        if self.project_chooser == Some(id) {
+        if self.project_chooser == Some(id) || self.github_has_panel(id) {
             return Task::none();
         }
         if matches!(self.windows.get(&id), Some(NativeWindow::Project(state)) if state.history_restore_is_busy())
@@ -5999,6 +6337,30 @@ impl NativeDesktop {
         event: Event,
         accelerator_fallback: bool,
     ) -> Task<Message> {
+        if matches!(event, Event::Window(window::Event::Focused)) {
+            self.request_github_probe(id);
+            return Task::none();
+        }
+        if self.github_has_panel(id) {
+            return match event {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }) => self.update_github(id, github_workflow::Action::Close),
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Tab),
+                    modifiers,
+                    ..
+                }) if accelerator_fallback => {
+                    if modifiers.shift() {
+                        iced::widget::operation::focus_previous()
+                    } else {
+                        iced::widget::operation::focus_next()
+                    }
+                }
+                _ => Task::none(),
+            };
+        }
         if matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { .. }))
             && matches!(self.windows.get(&id), Some(NativeWindow::Project(state)) if state.history_restore_is_busy())
         {
@@ -6286,6 +6648,25 @@ impl NativeDesktop {
                     id,
                     ProjectSurfaceMessage::Project(ProjectMessage::BeginHierarchyRename(node_id)),
                 );
+            }
+            if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                && let Some(NativeWindow::Project(state)) = self.windows.get_mut(&id)
+                && let Some(workspace) = state.workspace.as_mut()
+                && workspace.modal().is_none()
+                && !workspace.has_context_menu()
+                && workspace.editor().pending_delete_note().is_none()
+                && !workspace.editor().link_editor().is_open()
+                && workspace.editor().editing_comment_message().is_none()
+                && ![EditorPane::Primary, EditorPane::Companion]
+                    .into_iter()
+                    .any(|pane| workspace.editor().comment_composer(pane).is_some())
+                && let Some(still_open) = workspace.dismiss_assistant_conversations()
+            {
+                return iced::widget::operation::focus(if still_open {
+                    crate::HarnessTarget::AssistantConversationSearch.id()
+                } else {
+                    crate::HarnessTarget::AssistantDraft.id()
+                });
             }
             if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) && self.windows.get(&id).is_some_and(|w| matches!(w, NativeWindow::Project(state) if state.shell.global_search_is_open())) {
                 return self.update_project_surface(id, ProjectSurfaceMessage::Project(ProjectMessage::ShowExplorer));
@@ -6639,13 +7020,14 @@ impl NativeDesktop {
 
     /// Builds the launcher surface with owned display values. Keeping this
     /// static makes it usable by the headless visual-verification boundary.
-    fn launcher_view(&self) -> Element<'static, Message> {
+    fn launcher_view(&self, window: window::Id) -> Element<'static, Message> {
         launcher_surface(
             self.launcher.recent_projects(),
             self.launcher.new_project(),
             self.creating_project,
             self.opening_project,
             self.status.as_deref().map(str::to_owned),
+            self.callbacks.github_available().then_some(window),
         )
     }
 
@@ -6664,6 +7046,7 @@ impl NativeDesktop {
             false,
             false,
             None,
+            Some(window::Id::unique()),
         )
         .map(|_| ())
     }
@@ -6684,6 +7067,7 @@ impl NativeDesktop {
         close_failure: Option<&str>,
         notifications: &'a [WorkspaceNotification],
         notification_drawer_open: bool,
+        github_status: Option<&'static str>,
     ) -> Element<'a, Message> {
         let theme = ParchMintTheme::new(appearance);
         // Other destinations do not mount the editor. Building both panes here
@@ -6720,6 +7104,7 @@ impl NativeDesktop {
             editor,
             layout,
             inspector_expansion,
+            github_status,
         )
         .map(move |message| Message::ProjectSurface {
             window: id,
@@ -6977,6 +7362,25 @@ impl NativeDesktop {
         message: ProjectSurfaceMessage,
         draft_initialization: bool,
     ) -> Task<Message> {
+        if self.github_blocks_project_input(id) {
+            return Task::none();
+        }
+        if matches!(message, ProjectSurfaceMessage::ManageGitHub) {
+            return self.update_github(id, github_workflow::Action::Manage);
+        }
+        if let ProjectSurfaceMessage::ViewHistoryOriginals(checkpoint) = &message {
+            return parchmint_domain::decode_stable_id(checkpoint).map_or_else(
+                Task::none,
+                |bytes| {
+                    self.update_github(
+                        id,
+                        github_workflow::Action::ViewOriginals(
+                            parchmint_history_api::CheckpointId::from_bytes(bytes),
+                        ),
+                    )
+                },
+            );
+        }
         if matches!(
             &message,
             ProjectSurfaceMessage::Project(ProjectMessage::DisconnectChatGptPlan)
@@ -7043,6 +7447,7 @@ impl NativeDesktop {
                         | ProjectMessage::BeginManualResearchImport
                         | ProjectMessage::SetResearchSourceUrl(_)
                         | ProjectMessage::SetResearchImportTitle(_)
+                        | ProjectMessage::EditResearchImportBody(_)
                         | ProjectMessage::SetResearchImportDestination(_)
                         | ProjectMessage::SetResearchImportForm(_)
                         | ProjectMessage::SelectResearchOriginal(_)
@@ -7324,6 +7729,13 @@ impl NativeDesktop {
                 *evidence,
             );
         }
+        if let ProjectSurfaceMessage::Project(ProjectMessage::ApplyResearchEdit {
+            conversation_id,
+            turn,
+        }) = &message
+        {
+            return Self::apply_research_edit(id, state, conversation_id, *turn);
+        }
         if let ProjectSurfaceMessage::Project(ProjectMessage::ApplyCheckEdit { conversation_id }) =
             &message
         {
@@ -7364,6 +7776,55 @@ impl NativeDesktop {
             }
             return Task::none();
         }
+        if let ProjectSurfaceMessage::EditorCenter(EditorCenterMessage::AttachAssistantSelection(
+            pane,
+        )) = &message
+        {
+            let captured = Self::capture_assistant_selection(state, *pane);
+            if let Some(workspace) = state.workspace.as_mut() {
+                let tab = match workspace.assistant_tab() {
+                    crate::AssistantDockTab::Research => crate::AssistantDockTab::Research,
+                    _ => crate::AssistantDockTab::Ask,
+                };
+                workspace.update(ProjectMessage::SelectAssistantTab(tab));
+                let thread = workspace.assistant_thread_mut(tab);
+                thread.list_open = false;
+                match captured {
+                    Some(selected) => {
+                        thread.selection_attachment = Some(selected);
+                        thread.selection_only = false;
+                        thread.error = None;
+                    }
+                    None => {
+                        thread.error =
+                            Some("Select a passage in the editor before attaching it.".into())
+                    }
+                }
+            }
+            state.shell.layout_mut().set_inspector_visible(true);
+            return Self::focus_assistant_input(state, crate::HarnessTarget::AssistantDraft.id());
+        }
+        if let ProjectSurfaceMessage::Project(ProjectMessage::DraftResearchNote {
+            conversation_id,
+        }) = &message
+        {
+            if let Some(workspace) = state.workspace.as_mut()
+                && workspace.assistant_tab() == crate::AssistantDockTab::Research
+            {
+                let thread = workspace.assistant_thread_mut(crate::AssistantDockTab::Research);
+                if &thread.id == conversation_id
+                    && thread.pending.is_none()
+                    && thread.draft.trim().is_empty()
+                    && !thread.turns.is_empty()
+                {
+                    thread.draft = "Turn our discussion so far into a concise research note with a useful title. Preserve agreed facts and decisions, distinguish open questions, and include sources.".into();
+                    thread.draft_editor =
+                        iced::widget::text_editor::Content::with_text(&thread.draft);
+                    return Self::assistant_request_task(id, state);
+                }
+            }
+            return Task::none();
+        }
         let Some(workspace) = state.workspace.as_mut() else {
             return Task::none();
         };
@@ -7381,6 +7842,66 @@ impl NativeDesktop {
             return Task::none();
         }
 
+        if let ProjectSurfaceMessage::Project(
+            message @ (ProjectMessage::BeginAssistantReference
+            | ProjectMessage::AttachAssistantReference(_)),
+        ) = &message
+        {
+            workspace.update(message.clone());
+            workspace.mark_assistant_history_touched();
+            let error = Self::queue_assistant_conversation(state).err();
+            if let (Some(workspace), Some(error)) = (state.workspace.as_mut(), error) {
+                workspace.set_assistant_history_error(Some(error));
+            }
+            return Self::focus_assistant_input(state, crate::HarnessTarget::AssistantDraft.id());
+        }
+
+        if matches!(
+            &message,
+            ProjectSurfaceMessage::Project(ProjectMessage::ConfirmResearchImport)
+        ) && workspace.assistant_tab() != crate::AssistantDockTab::Research
+        {
+            return Task::none();
+        }
+        if let ProjectSurfaceMessage::Project(
+            message @ (ProjectMessage::ToggleAssistantConversationList(_)
+            | ProjectMessage::SelectAssistantConversation { .. }
+            | ProjectMessage::NewAssistantConversation(_)),
+        ) = &message
+        {
+            let persistent = !matches!(message, ProjectMessage::ToggleAssistantConversationList(_));
+            workspace.update(message.clone());
+            let list_open = workspace
+                .assistant_thread(workspace.assistant_tab())
+                .is_some_and(|thread| thread.list_open);
+            if persistent {
+                workspace.mark_assistant_history_touched();
+                let error = Self::queue_assistant_conversation(state).err();
+                if let (Some(workspace), Some(error)) = (state.workspace.as_mut(), error) {
+                    workspace.set_assistant_history_error(Some(error));
+                }
+            }
+            return Self::focus_assistant_input(
+                state,
+                if list_open {
+                    crate::HarnessTarget::AssistantConversationSearch.id()
+                } else {
+                    crate::HarnessTarget::AssistantDraft.id()
+                },
+            );
+        }
+        if let ProjectSurfaceMessage::Project(
+            message @ (ProjectMessage::BeginAssistantConversationRenameById(_)
+            | ProjectMessage::BeginAssistantConversationRename(_)),
+        ) = &message
+        {
+            workspace.update(message.clone());
+            return Self::focus_assistant_input(
+                state,
+                crate::HarnessTarget::AssistantConversationName.id(),
+            );
+        }
+
         if let ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantDraft {
             tab,
             conversation_id,
@@ -7393,10 +7914,7 @@ impl NativeDesktop {
                 value: value.clone(),
             });
             workspace.mark_assistant_history_touched();
-            let error = Self::queue_assistant_conversation(state).err();
-            if let (Some(workspace), Some(error)) = (state.workspace.as_mut(), error) {
-                workspace.set_assistant_history_error(Some(error));
-            }
+            state.assistant_history_debounce.schedule(Instant::now());
             return Task::none();
         }
 
@@ -7414,10 +7932,20 @@ impl NativeDesktop {
             });
             if edited {
                 workspace.mark_assistant_history_touched();
-                let error = Self::queue_assistant_conversation(state).err();
-                if let (Some(workspace), Some(error)) = (state.workspace.as_mut(), error) {
-                    workspace.set_assistant_history_error(Some(error));
-                }
+                state.assistant_history_debounce.schedule(Instant::now());
+            }
+            return Task::none();
+        }
+
+        if let ProjectSurfaceMessage::Project(
+            message @ ProjectMessage::BrowseAssistantPrompt { .. },
+        ) = &message
+        {
+            workspace.update(message.clone());
+            workspace.mark_assistant_history_touched();
+            let error = Self::queue_assistant_conversation(state).err();
+            if let (Some(workspace), Some(error)) = (state.workspace.as_mut(), error) {
+                workspace.set_assistant_history_error(Some(error));
             }
             return Task::none();
         }
@@ -7441,20 +7969,31 @@ impl NativeDesktop {
             return Task::none();
         }
 
-        if let ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModelPickerOpen(open)) =
-            &message
-        {
-            if !open {
-                return Task::none();
+        if let Some((settings_mode, refresh)) = match &message {
+            ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModelPickerOpen(true)) => {
+                Some((false, false))
             }
+            ProjectSurfaceMessage::Project(
+                ProjectMessage::SetAssistantSettingsModelPickerOpen(true),
+            ) => Some((true, false)),
+            ProjectSurfaceMessage::Project(ProjectMessage::RefreshAssistantModels {
+                settings_mode,
+            }) => Some((*settings_mode, true)),
+            _ => None,
+        } {
             let settings = workspace.assistant_settings_mut();
-            if settings.models_loading {
+            let Some((generation, profile)) =
+                settings.begin_model_catalog(settings_mode, refresh, Instant::now())
+            else {
                 return Task::none();
+            };
+            let mut request_profile = profile.clone();
+            // Model discovery does not send the configured model. Allow a
+            // empty model setting to recover through the picker while
+            // retaining the actual draft as the stale-result identity.
+            if request_profile.model.trim().is_empty() {
+                request_profile.model = "model-discovery".into();
             }
-            settings.models_loading = true;
-            settings.models_error = None;
-            let profile = settings.saved_profile.clone();
-            let request_profile = profile.clone();
             let session = state.project.session;
             let callbacks = Arc::clone(&self.callbacks);
             return Task::perform(
@@ -7464,6 +8003,7 @@ impl NativeDesktop {
                 move |result| Message::AssistantModelsFinished {
                     window: id,
                     session,
+                    generation,
                     profile,
                     result,
                 },
@@ -7473,10 +8013,11 @@ impl NativeDesktop {
             &message
         {
             let settings = workspace.assistant_settings_mut();
-            if settings.busy || settings.saved_profile.model == *model {
+            let current_profile = &settings.saved_profile;
+            if settings.busy || current_profile.model == *model {
                 return Task::none();
             }
-            if settings.models_profile.as_ref() != Some(&settings.saved_profile)
+            if settings.models_profile.as_ref() != Some(current_profile)
                 || !settings.models.contains(model)
             {
                 settings.models_error =
@@ -7568,7 +8109,7 @@ impl NativeDesktop {
                         edit_generation,
                         cancelled: cancelled.clone(),
                         profile,
-                        result,
+                        result: Box::new(result),
                     }
                 },
             );
@@ -7596,6 +8137,11 @@ impl NativeDesktop {
                 settings.profile.clone()
             };
             if !removing_key {
+                if let Err(error) = profile.validate_system_prompts() {
+                    settings.busy = false;
+                    settings.error = Some(error);
+                    return Task::none();
+                }
                 let values = crate::project_workspace::parse_dollars(&settings.budget_draft)
                     .zip(crate::project_workspace::parse_dollars(
                         &settings.warning_draft,
@@ -7866,6 +8412,8 @@ impl NativeDesktop {
             | ProjectSurfaceMessage::OpenAssistantSource(_)
             | ProjectSurfaceMessage::ReturnToWriting
             | ProjectSurfaceMessage::SaveResearchOriginal(_)
+            | ProjectSurfaceMessage::ViewHistoryOriginals(_)
+            | ProjectSurfaceMessage::ManageGitHub
             | ProjectSurfaceMessage::OpenDocumentHistory(_) => unreachable!(),
             ProjectSurfaceMessage::ToggleExplorer => {
                 let visible = workspace.editor().expanded_pane().is_some()
@@ -8051,6 +8599,13 @@ impl NativeDesktop {
                 } else if matches!(message, ProjectMessage::ShowExplorer) {
                     state.shell.close_global_search();
                 }
+
+                let defer_research_draft = matches!(
+                    &message,
+                    ProjectMessage::SetResearchSourceUrl(_)
+                        | ProjectMessage::SetResearchImportTitle(_)
+                        | ProjectMessage::EditResearchImportBody(_)
+                );
                 let persist_research_draft = matches!(
                     &message,
                     ProjectMessage::BeginResearchImport { .. }
@@ -8064,6 +8619,7 @@ impl NativeDesktop {
                         | ProjectMessage::BeginManualResearchImport
                         | ProjectMessage::SetResearchSourceUrl(_)
                         | ProjectMessage::SetResearchImportTitle(_)
+                        | ProjectMessage::EditResearchImportBody(_)
                         | ProjectMessage::SetResearchImportDestination(_)
                         | ProjectMessage::SetResearchImportForm(_)
                         | ProjectMessage::SelectResearchOriginal(_)
@@ -8073,7 +8629,31 @@ impl NativeDesktop {
                         | ProjectMessage::ToggleAssistantContextRule { .. }
                         | ProjectMessage::SetAssistantContextScope { .. }
                         | ProjectMessage::SetAssistantSelectionOnly { .. }
-                );
+                ) && !matches!(&message, ProjectMessage::EditResearchImportBody(action) if !action.is_edit());
+                let focus_assistant_draft = match &message {
+                    ProjectMessage::ClearAssistantSelectionAttachment => true,
+                    ProjectMessage::ToggleAssistantContextRule {
+                        tab,
+                        conversation_id,
+                        ..
+                    }
+                    | ProjectMessage::SetAssistantContextScope {
+                        tab,
+                        conversation_id,
+                        ..
+                    }
+                    | ProjectMessage::SetAssistantSelectionOnly {
+                        tab,
+                        conversation_id,
+                        ..
+                    } => {
+                        workspace.assistant_tab() != crate::AssistantDockTab::Notes
+                            && workspace
+                                .assistant_thread(*tab)
+                                .is_some_and(|thread| &thread.id == conversation_id)
+                    }
+                    _ => false,
+                };
                 let previous_section = workspace.cards().section_id().to_owned();
                 let mut effects = workspace.update(message);
                 for effect in &mut effects {
@@ -8087,31 +8667,41 @@ impl NativeDesktop {
                 }
                 if persist_research_draft {
                     workspace.mark_assistant_history_touched();
-                    let snapshot = workspace.assistant_conversation_snapshot();
-                    let queued = state
-                        .project
-                        .ports()
-                        .map(|ports| {
-                            let access = ports.access().map_err(|error| error.to_string())?;
-                            access
-                                .assistant(|assistant| {
-                                    assistant.map(|service| service.queue_conversation(snapshot))
+                    if defer_research_draft {
+                        state.assistant_history_debounce.schedule(Instant::now());
+                    } else {
+                        let queued = state.assistant_history_debounce.flush(|| {
+                            let snapshot = workspace.assistant_conversation_snapshot();
+                            state
+                                .project
+                                .ports()
+                                .map(|ports| {
+                                    let access =
+                                        ports.access().map_err(|error| error.to_string())?;
+                                    access
+                                        .assistant(|assistant| {
+                                            assistant
+                                                .map(|service| service.queue_conversation(snapshot))
+                                        })
+                                        .map_err(|error| error.to_string())?
+                                        .transpose()
                                 })
-                                .map_err(|error| error.to_string())?
-                                .transpose()
-                        })
-                        .unwrap_or(Ok(None));
-                    match queued {
-                        Ok(Some(())) => workspace.set_assistant_history_check_pending(true),
-                        Ok(None) => {}
-                        Err(error) => {
-                            workspace.set_assistant_history_error(Some(error));
-                            if let Some(nonce) = effects.iter().find_map(|effect| match effect {
-                                ProjectEffect::ImportResearch { nonce, .. } => Some(*nonce),
-                                _ => None,
-                            }) {
-                                workspace.complete_research_import(nonce, false);
-                                return Task::none();
+                                .unwrap_or(Ok(None))
+                        });
+                        match queued {
+                            Ok(Some(())) => workspace.set_assistant_history_check_pending(true),
+                            Ok(None) => {}
+                            Err(error) => {
+                                workspace.set_assistant_history_error(Some(error));
+                                if let Some(nonce) =
+                                    effects.iter().find_map(|effect| match effect {
+                                        ProjectEffect::ImportResearch { nonce, .. } => Some(*nonce),
+                                        _ => None,
+                                    })
+                                {
+                                    workspace.complete_research_import(nonce, false);
+                                    return Task::none();
+                                }
                             }
                         }
                     }
@@ -8180,6 +8770,15 @@ impl NativeDesktop {
                 let mut direct = Vec::new();
                 let mut retry_project = false;
                 let mut tasks = Vec::new();
+                if focus_assistant_draft {
+                    state.shell.focus(crate::FocusTarget::Inspector);
+                    for binding in state.editor_bindings.values() {
+                        let _ = binding.host().blur();
+                    }
+                    tasks.push(iced::widget::operation::focus(
+                        crate::HarnessTarget::AssistantDraft.id(),
+                    ));
+                }
                 if let Some(pane) = new_scratch_pane {
                     state.shell.select_destination(RibbonDestination::Editor);
                     if let Some(document) = workspace.editor().pane(pane).active_document() {
@@ -9132,12 +9731,19 @@ impl NativeDesktop {
                             | crate::EditorMessage::BeginEditHoveredNote { .. }
                     )
                 });
+                // Mounted selection/focus messages focus the editor adapter.
+                // Transfer Iced focus too, so a previously active text input
+                // cannot keep receiving the same keystrokes.
                 let restore_pane_focus = matches!(
                     &message,
                     EditorCenterMessage::Workspace(
                         crate::EditorMessage::TogglePaneFocus(_)
                             | crate::EditorMessage::ToggleCompanion
-                    )
+                    ) | EditorCenterMessage::Mounted {
+                        message: parchmint_editor_iced::MountedEditorMessage::Focus(_)
+                            | parchmint_editor_iced::MountedEditorMessage::SetSelection(_),
+                        ..
+                    }
                 );
                 let refresh_local_search = message.workspace_messages().iter().any(|message| {
                     matches!(
@@ -9445,11 +10051,10 @@ impl NativeDesktop {
                                 );
                             }
                             if !update.document_changed() {
-                                return if presentation_changed {
-                                    pane_focus_task
-                                } else {
-                                    Task::none()
-                                };
+                                // Selection-only updates still transfer keyboard focus.
+                                // Dropping this task leaves a previously focused Iced
+                                // input and the mounted editor accepting the same keys.
+                                return pane_focus_task;
                             }
                             if let Some(document_id) = workspace
                                 .editor()
@@ -10896,7 +11501,15 @@ impl NativeDesktop {
                     self.after_persistent_mutation_terminal(window, terminal, None)
                 })
             }
-            Ok(ProjectEffectCompletion::WorkflowSnapshot(snapshot)) => {
+            Ok(
+                completion @ (ProjectEffectCompletion::WorkflowSnapshot(_)
+                | ProjectEffectCompletion::AdoptedSnapshot(_)),
+            ) => {
+                let (snapshot, adopted_from_github) = match completion {
+                    ProjectEffectCompletion::WorkflowSnapshot(snapshot) => (snapshot, false),
+                    ProjectEffectCompletion::AdoptedSnapshot(snapshot) => (snapshot, true),
+                    _ => unreachable!(),
+                };
                 let created_draft = match mutation.as_ref().map(|ticket| &ticket.effect) {
                     Some(ProjectEffect::CreateDraft { pane, scratch_id }) => snapshot
                         .project
@@ -10959,13 +11572,14 @@ impl NativeDesktop {
                         .map(parchmint_domain::DocumentId::from_bytes),
                     _ => None,
                 };
-                let restoring_history = matches!(
-                    mutation.as_ref().map(|ticket| &ticket.effect),
-                    Some(ProjectEffect::RestoreHistory {
-                        scope: crate::HistoryRestoreScope::EntireProject,
-                        ..
-                    })
-                );
+                let restoring_history = adopted_from_github
+                    || matches!(
+                        mutation.as_ref().map(|ticket| &ticket.effect),
+                        Some(ProjectEffect::RestoreHistory {
+                            scope: crate::HistoryRestoreScope::EntireProject,
+                            ..
+                        })
+                    );
                 if restoring_history {
                     // A History restore replaces every canonical document.
                     // Mounted and retained sessions are mutable working copies,
@@ -11170,7 +11784,10 @@ impl NativeDesktop {
                     reopen,
                     state.workspace.as_deref(),
                 );
-                let refresh = if history_action.is_some() {
+                let refresh = if history_action.is_some()
+                    || adopted_from_github
+                        && state.shell.destination() == RibbonDestination::History
+                {
                     match (state.service_feeds.as_ref(), state.workspace.as_mut()) {
                         (Some(feeds), Some(workspace)) => {
                             let ticket = workspace.begin_task(ProjectTask::LoadHistory);
@@ -11282,6 +11899,7 @@ impl NativeDesktop {
             }
             Ok(ProjectEffectCompletion::RefreshedSnapshot(snapshot)) => {
                 let snapshot = *snapshot;
+                let through_revision = snapshot.project.revision.value();
                 Self::prune_deleted_document_sessions(state, &snapshot);
                 if let Some(workspace) = state.workspace.as_mut() {
                     // Project mutations are optimistically reduced before
@@ -11297,10 +11915,10 @@ impl NativeDesktop {
                     ) {
                         workspace.reconcile_snapshot(&snapshot);
                     }
-                    workspace.update(ProjectMessage::MarkDirty(snapshot.project.revision.value()));
+                    workspace.update(ProjectMessage::MarkDirty(through_revision));
                 }
                 if let Some(project_ui) = state.project.project_ui.as_mut() {
-                    project_ui.snapshot = Arc::new(snapshot.clone());
+                    project_ui.snapshot = Arc::new(snapshot);
                     state.effect_executor = Some(NativeProjectEffectExecutor::new(
                         project_ui.ports.clone(),
                         Arc::clone(&project_ui.snapshot),
@@ -11328,7 +11946,6 @@ impl NativeDesktop {
                     self.status = Some(DesktopStatus::Error(error));
                     return Task::none();
                 };
-                let through_revision = snapshot.project.revision.value();
                 state.autosave.save_in_flight = true;
                 if let Some(workspace) = state.workspace.as_mut() {
                     workspace.update(ProjectMessage::StartSave(through_revision));
@@ -13630,20 +14247,27 @@ impl NativeDesktop {
 
     fn queue_assistant_conversation(state: &mut NativeProjectState) -> Result<(), String> {
         let Some(workspace) = state.workspace.as_ref() else {
+            state.assistant_history_debounce.queued();
             return Ok(());
         };
         if !workspace.assistant_history_touched() {
+            state.assistant_history_debounce.queued();
             return Ok(());
         }
         let Some(ports) = state.project.ports() else {
+            state.assistant_history_debounce.queued();
             return Ok(());
         };
-        let snapshot = workspace.assistant_conversation_snapshot();
-        let access = ports.access().map_err(|error| error.to_string())?;
-        access
-            .assistant(|assistant| assistant.map(|service| service.queue_conversation(snapshot)))
-            .map_err(|error| error.to_string())?
-            .transpose()?;
+        state.assistant_history_debounce.flush(|| {
+            let snapshot = workspace.assistant_conversation_snapshot();
+            let access = ports.access().map_err(|error| error.to_string())?;
+            access
+                .assistant(|assistant| {
+                    assistant.map(|service| service.queue_conversation(snapshot))
+                })
+                .map_err(|error| error.to_string())?
+                .transpose()
+        })?;
         if let Some(workspace) = state.workspace.as_mut() {
             workspace.set_assistant_history_check_pending(true);
         }
@@ -13815,6 +14439,207 @@ impl NativeDesktop {
         Task::none()
     }
 
+    fn apply_research_edit(
+        window: window::Id,
+        state: &mut NativeProjectState,
+        conversation_id: &str,
+        turn_index: usize,
+    ) -> Task<Message> {
+        use crate::AssistantDockTab;
+        let proposal = state.workspace.as_ref().and_then(|workspace| {
+            if workspace.assistant_tab() != AssistantDockTab::Research {
+                return None;
+            }
+            let thread = workspace.assistant_thread(AssistantDockTab::Research)?;
+            if thread.id != conversation_id || thread.pending.is_some() {
+                return None;
+            }
+            let turn = thread.turns.get(turn_index)?;
+            if turn.mode != AssistantDockTab::Research {
+                return None;
+            }
+            let target = turn.result.edit_proposal_target.clone()?;
+            let call = turn
+                .result
+                .response
+                .tool_calls
+                .iter()
+                .find(|call| call.name == "edit_research_document")?;
+            let replacement = call.arguments.get("replacement")?.as_str()?.to_owned();
+            Some((target, replacement))
+        });
+        let Some((target, replacement)) = proposal else {
+            return Task::none();
+        };
+        let validated = (|| -> Result<_, String> {
+            let workspace = state
+                .workspace
+                .as_ref()
+                .ok_or("The project is unavailable.")?;
+            if state.project_mutations.blocks_close() {
+                return Err(
+                    "Wait for the current project change to finish before applying this edit."
+                        .into(),
+                );
+            }
+            let node = workspace
+                .node_for_document(&stable_id_string(target.document.as_bytes()))
+                .ok_or("The Research document is no longer available.")?;
+            let research_root = stable_id_string(
+                parchmint_domain::ProjectSection::Research
+                    .root_id()
+                    .as_bytes(),
+            );
+            if workspace.explorer().section_id(&node) != Some(research_root.as_str()) {
+                return Err("This edit can only change a document still in Research.".into());
+            }
+            parchmint_assistant_core::edit_proposal::validate_replacement(
+                &replacement,
+                &target.original,
+            )
+            .map_err(|_| "The proposed replacement is invalid.")?;
+            let binding = state
+                .editor_bindings
+                .get(&EditorPane::Primary)
+                .ok_or("Open the target passage before applying this edit.")?;
+            let session = binding.session();
+            if state.mounted_documents.get(&EditorPane::Primary) != Some(&target.document)
+                || !mount_matches_active_document(
+                    workspace
+                        .editor()
+                        .pane(EditorPane::Primary)
+                        .active_document(),
+                    target.document,
+                )
+            {
+                return Err(
+                    "Open the Research document using Open document before applying this edit."
+                        .into(),
+                );
+            }
+            let adapter = state
+                .project
+                .editor_adapter()
+                .cloned()
+                .ok_or("The editor is unavailable.")?;
+            let revision = adapter
+                .revision(session.clone())
+                .map_err(|error| error.to_string())?;
+            if revision.value() != target.revision {
+                return Err("The document changed. Request a new Research edit.".into());
+            }
+            let projection =
+                iced::futures::executor::block_on(adapter.project(session.clone(), revision))
+                    .map_err(|_| "Could not verify the current passage.")?;
+            let mut block_start = 0_u64;
+            let mut unformatted_paragraph = false;
+            for block in projection.semantic().blocks() {
+                let block_end = block_start.saturating_add(block.scalar_len() as u64);
+                if target.start >= block_start && target.end <= block_end {
+                    unformatted_paragraph = block.kind()
+                        == parchmint_editor_api::SemanticBlockKind::Paragraph
+                        && block.marks().is_empty();
+                    break;
+                }
+                block_start = block_end.saturating_add(1);
+            }
+            if !unformatted_paragraph {
+                return Err("The passage formatting changed. Request a new Research edit.".into());
+            }
+            validate_research_edit_snapshot(
+                &target,
+                &replacement,
+                workspace.explorer().section_id(&node) == Some(research_root.as_str()),
+                revision.value(),
+                &projection.semantic().plain_text(),
+            )?;
+            Ok((adapter, session, binding.view(), revision))
+        })();
+        let (adapter, session, view, revision) = match validated {
+            Ok(values) => values,
+            Err(error) => {
+                if let Some(thread) = state.workspace.as_mut().and_then(|workspace| {
+                    workspace
+                        .assistant_thread_by_id_mut(AssistantDockTab::Research, conversation_id)
+                }) {
+                    thread.error = Some(error);
+                }
+                return Task::none();
+            }
+        };
+        let result = adapter.execute(
+            session.clone(),
+            EditorCommandOrigin::new(view),
+            AdapterEditorCommand::new(
+                revision,
+                EditorCommandKind::ReplaceRangeWithSemanticText {
+                    range: EditorSelection::new(target.start.into(), target.end.into()),
+                    text: replacement,
+                    marks: Vec::new(),
+                },
+            ),
+        );
+        let current = adapter.revision(session.clone());
+        // Retain the preview only when the adapter confirms execution failed
+        // without advancing the document. An ambiguous operation is never replayed.
+        let consumed =
+            result.is_ok() || current.as_ref().ok().is_none_or(|after| *after > revision);
+        if consumed
+            && let Some(thread) = state.workspace.as_mut().and_then(|workspace| {
+                workspace.assistant_thread_by_id_mut(AssistantDockTab::Research, conversation_id)
+            })
+            && let Some(turn) = thread.turns.get_mut(turn_index)
+        {
+            turn.result.edit_proposal_target = None;
+        }
+        if let Ok(after) = current.as_ref()
+            && *after > revision
+        {
+            state
+                .autosave
+                .mark_dirty(session.clone(), *after, Instant::now());
+            if let Some(workspace) = state.workspace.as_mut() {
+                workspace.update(ProjectMessage::MarkEditorDirty);
+                workspace
+                    .editor_mut()
+                    .update(crate::EditorMessage::SetDocumentRevision {
+                        document_id: stable_id_string(target.document.as_bytes()),
+                        revision: after.value(),
+                    });
+            }
+            state
+                .pending_spellchecks
+                .insert(view, Instant::now() + Duration::from_millis(400));
+        } else if current.is_err() {
+            state.autosave.mark_dirty(
+                session.clone(),
+                EditorRevision::from(revision.value().saturating_add(1)),
+                Instant::now(),
+            );
+            if let Some(workspace) = state.workspace.as_mut() {
+                workspace.update(ProjectMessage::MarkEditorDirty);
+            }
+        }
+        let presentation = Self::refresh_shared_editor_hosts(&state.editor_bindings, &session);
+        if let Some(error) = result
+            .err()
+            .map(|error| error.to_string())
+            .or_else(|| current.err().map(|error| error.to_string()))
+            .or_else(|| presentation.err())
+            && let Some(thread) = state.workspace.as_mut().and_then(|workspace| {
+                workspace.assistant_thread_by_id_mut(AssistantDockTab::Research, conversation_id)
+            })
+        {
+            thread.error = Some(if consumed {
+                format!("The edit may have been applied; check the document. {error}")
+            } else {
+                format!("The edit wasn't applied. {error}")
+            });
+        }
+        let _ = window;
+        Task::none()
+    }
+
     fn assistant_edit_proposal_task(
         window: window::Id,
         state: &mut NativeProjectState,
@@ -13918,6 +14743,7 @@ impl NativeDesktop {
             target: Some(target),
             context_scope: scope,
             selected_text: None,
+            selection_is_exclusive: false,
             pinned_context: Vec::new(),
             excluded_context: excluded,
             history: Vec::new(),
@@ -13992,8 +14818,56 @@ impl NativeDesktop {
         )
     }
 
+    fn focus_assistant_input(
+        state: &mut NativeProjectState,
+        target: iced::widget::Id,
+    ) -> Task<Message> {
+        // An overlay can consume the click before the mounted editor sees it.
+        // Iced field focus alone does not blur that separate editor session.
+        state.shell.focus(crate::FocusTarget::Inspector);
+        for binding in state.editor_bindings.values() {
+            let _ = binding.host().blur();
+        }
+        iced::widget::operation::focus(target)
+    }
+
+    fn capture_assistant_selection(
+        state: &NativeProjectState,
+        pane: EditorPane,
+    ) -> Option<crate::project_workspace::AssistantSelectionAttachment> {
+        let workspace = state.workspace.as_ref()?;
+        let binding = state.editor_bindings.get(&pane)?;
+        let document = *state.mounted_documents.get(&pane)?;
+        if !mount_matches_active_document(workspace.editor().pane(pane).active_document(), document)
+        {
+            return None;
+        }
+        let adapter = state.project.editor_adapter()?;
+        let selection = adapter
+            .selection_clipboard(binding.session(), binding.view())
+            .ok()??;
+        let range = adapter.selection(binding.session(), binding.view()).ok()?;
+        let text = selection.plain_text();
+        if range.is_collapsed()
+            || selection.selection() != range
+            || text.trim().is_empty()
+            || text.len() > parchmint_ui_api::MAX_ASSISTANT_SELECTION_BYTES
+        {
+            return None;
+        }
+        Some(crate::project_workspace::AssistantSelectionAttachment {
+            selected: parchmint_ui_api::AssistantSelectedText {
+                document,
+                revision: selection.revision(),
+                text: text.to_owned(),
+            },
+            session: binding.session(),
+            range,
+        })
+    }
+
     fn assistant_request_task(window: window::Id, state: &mut NativeProjectState) -> Task<Message> {
-        use parchmint_assistant_api::{AssistantMode, note_intent};
+        use parchmint_assistant_api::AssistantMode;
         let Some(workspace) = state.workspace.as_ref() else {
             return Task::none();
         };
@@ -14022,9 +14896,8 @@ impl NativeDesktop {
             return Task::none();
         }
         let selection_only = mode != AssistantMode::Research && thread.selection_only;
-        let explicit_notes = (mode == AssistantMode::Ask)
-            .then_some(thread.explicit_notes)
-            .flatten();
+        // Notes accompany retrieved documents automatically in both modes.
+        let explicit_notes = None;
         let prompt = if thread.draft.trim().is_empty() {
             crate::project_workspace::DEFAULT_CHECK_PROMPT.to_owned()
         } else {
@@ -14033,19 +14906,13 @@ impl NativeDesktop {
         let history = thread
             .turns
             .iter()
-            .filter(|turn| {
-                mode != AssistantMode::Research && turn.mode != crate::AssistantDockTab::Research
-            })
-            .rev()
-            .take(40)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
             .map(|turn| parchmint_ui_api::AssistantHistoryTurn {
                 question: turn.question.clone(),
                 answer: assistant_history_answer(&turn.result),
                 provider_binding: turn.result.provider_binding.clone(),
                 notes_derived: turn.result.notes_derived,
+                context_document_ids: turn.result.history_document_ids.clone(),
+                captured_context: turn.result.context.clone(),
             })
             .collect();
         let target_id = if mode == AssistantMode::Research {
@@ -14069,9 +14936,7 @@ impl NativeDesktop {
                 .map(|id| stable_id_bytes(id).map(parchmint_domain::NodeId::from_bytes))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let (pinned_context, excluded_context, context_scope) = if mode == AssistantMode::Research {
-            (Vec::new(), Vec::new(), None)
-        } else {
+        let (pinned_context, excluded_context, context_scope) = {
             match (
                 parse_context(&thread.pinned_context),
                 parse_context(&thread.excluded_context),
@@ -14112,85 +14977,7 @@ impl NativeDesktop {
             return Task::none();
         };
         let adapter = state.project.editor_adapter().cloned();
-        let note_access = if mode == AssistantMode::Ask {
-            note_intent(&prompt)
-        } else {
-            Default::default()
-        };
-        if let Some(parchmint_ui_api::AssistantExplicitNotes::Document {
-            document: expected, ..
-        }) = explicit_notes
-        {
-            let active = workspace
-                .editor()
-                .pane(EditorPane::Primary)
-                .active_document()
-                .and_then(|id| stable_id_bytes(id).ok())
-                .map(parchmint_domain::DocumentId::from_bytes);
-            if active != Some(expected) {
-                state.workspace.as_mut().unwrap().assistant_thread_mut(tab).error = Some(
-                    "The selected notes belong to a different document. Choose the note scope again."
-                        .into(),
-                );
-                return Task::none();
-            }
-        }
-        if explicit_notes.is_some_and(|scope| match scope {
-            parchmint_ui_api::AssistantExplicitNotes::Document {
-                project_revision,
-                tree_hash,
-                ..
-            }
-            | parchmint_ui_api::AssistantExplicitNotes::Project {
-                project_revision,
-                tree_hash,
-            } => {
-                project_revision != workspace.project_revision()
-                    || Some(tree_hash) != workspace.assistant_note_tree_hash()
-            }
-        }) {
-            state
-                .workspace
-                .as_mut()
-                .unwrap()
-                .assistant_thread_mut(tab)
-                .error = Some("The project changed. Choose the note scope again.".into());
-            return Task::none();
-        }
-        if explicit_notes.is_some() && note_access.create {
-            state
-                .workspace
-                .as_mut()
-                .unwrap()
-                .assistant_thread_mut(tab)
-                .error = Some("Clear the selected note context before creating a note.".into());
-            return Task::none();
-        }
-        if explicit_notes.is_some_and(|scope| {
-            parchmint_assistant_api::explicit_note_scope_conflicts(
-                &prompt,
-                matches!(
-                    scope,
-                    parchmint_ui_api::AssistantExplicitNotes::Project { .. }
-                ),
-            )
-        }) {
-            state.workspace.as_mut().unwrap().assistant_thread_mut(tab).error = Some(
-                "The note request conflicts with the selected scope. Choose a scope or rephrase it."
-                    .into(),
-            );
-            return Task::none();
-        }
-        if selection_only && (note_access.read || explicit_notes.is_some()) {
-            state
-                .workspace
-                .as_mut()
-                .unwrap()
-                .assistant_thread_mut(tab)
-                .error =
-                Some(parchmint_assistant_api::AssistantError::SelectionNoteScope.to_string());
-            return Task::none();
-        }
+        let mut selection_attachment_refresh = None;
         let selection_capture = if selection_only {
             let captured = (|| {
                 let binding = state.editor_bindings.get(&EditorPane::Primary)?;
@@ -14245,90 +15032,51 @@ impl NativeDesktop {
                 return Task::none();
             }
             captured
-        } else {
-            None
-        };
-        if mode == AssistantMode::Ask
-            && !note_access.read
-            && explicit_notes.is_none()
-            && !note_access.create
-            && parchmint_assistant_api::note_read_needs_clarification(&prompt)
-        {
-            state
-                .workspace
-                .as_mut()
-                .unwrap()
-                .assistant_thread_mut(tab)
-                .error = Some("Clarify which notes to use. Your request is retained.".into());
-            return Task::none();
-        }
-        if explicit_notes.is_none()
-            && note_access.read
-            && !parchmint_assistant_api::note_read_scope_is_current_or_project(&prompt)
-        {
-            state.workspace.as_mut().unwrap().assistant_thread_mut(tab).error = Some(
-                "Open the document whose notes you want, or ask for notes across the project. Your request is retained.".into(),
-            );
-            return Task::none();
-        }
-        if note_access.create
-            && !parchmint_assistant_api::note_creation_targets_current_selection(&prompt)
-        {
-            let thread = state.workspace.as_mut().unwrap().assistant_thread_mut(tab);
-            thread.note_proposal = prompt
-                .split_once(':')
-                .map(|(_, body)| body.trim())
-                .filter(|body| !body.is_empty() && body.chars().count() <= 4096)
-                .map(str::to_owned);
-            thread.error = Some(
-                "Select the target passage, then use ‘Add a note here: …’ to create a note. Your request is retained.".into(),
-            );
-            let error = Self::queue_assistant_conversation(state).err();
-            if let (Some(workspace), Some(error)) = (state.workspace.as_mut(), error) {
-                workspace.set_assistant_history_error(Some(error));
-            }
-            return Task::none();
-        }
-        let note_origin = if note_access.create {
-            let captured = (|| {
-                let binding = state.editor_bindings.get(&EditorPane::Primary)?;
-                let document = *state.mounted_documents.get(&EditorPane::Primary)?;
-                if !mount_matches_active_document(
-                    workspace
-                        .editor()
-                        .pane(EditorPane::Primary)
-                        .active_document(),
-                    document,
-                ) {
-                    return None;
-                }
-                let adapter = adapter.as_ref()?;
-                let session = binding.session();
-                let view = binding.view();
-                Some(crate::project_workspace::AssistantNoteOrigin {
-                    document,
-                    revision: adapter.revision(session.clone()).ok()?,
-                    selection: adapter.selection(session.clone(), view).ok()?,
-                    session,
-                    view,
+        } else if let Some(attachment) = thread.selection_attachment.clone() {
+            let selected = &attachment.selected;
+            let session = state
+                .mounted_documents
+                .iter()
+                .find(|(_, document)| **document == selected.document)
+                .and_then(|(pane, _)| {
+                    state
+                        .editor_bindings
+                        .get(pane)
+                        .map(|binding| binding.session())
                 })
-            })();
-            if captured.is_none() {
-                state
-                    .workspace
-                    .as_mut()
-                    .unwrap()
-                    .assistant_thread_mut(tab)
-                    .error = Some("Open a document before asking to create a note.".into());
+                .or_else(|| {
+                    state
+                        .retained_editor_sessions
+                        .get(&selected.document)
+                        .cloned()
+                });
+            let validated = session
+                .filter(|session| session == &attachment.session)
+                .and_then(|session| {
+                    adapter
+                        .as_ref()?
+                        .validate_text_attachment(
+                            session,
+                            selected.revision,
+                            attachment.range,
+                            &selected.text,
+                        )
+                        .ok()
+                });
+            let Some((revision, range)) = validated else {
+                state.workspace.as_mut().unwrap().assistant_thread_mut(tab).error = Some("The attached passage changed or its position can no longer be verified. Reattach the passage.".into());
                 return Task::none();
-            }
-            captured
+            };
+            selection_attachment_refresh = Some((revision, range));
+            let mut selected = attachment.selected;
+            selected.revision = revision;
+            Some((selected, attachment.session))
         } else {
             None
         };
-        let plans = if mode == AssistantMode::Research {
-            Vec::new()
-        } else if let Some(adapter) = adapter.as_ref() {
+        // Ask never captures an origin for a project mutation.
+        let note_origin = None;
+        let plans = if let Some(adapter) = adapter.as_ref() {
             match Self::project_state_sessions(state)
                 .and_then(|sessions| editor_projection_plans(adapter, sessions, &BTreeMap::new()))
             {
@@ -14357,45 +15105,33 @@ impl NativeDesktop {
                 .unwrap()
                 .assistant_thread_mut(tab)
                 .error = Some(
-                "The selection changed before it could be captured. Select the text and try again."
+                "The attached passage changed while it was being captured. Please try again."
                     .into(),
             );
             return Task::none();
         }
-        let default_check_title = (mode == AssistantMode::Check
-            && prompt == crate::project_workspace::DEFAULT_CHECK_PROMPT)
-            .then(|| {
-                state
-                    .workspace
-                    .as_ref()
-                    .and_then(|workspace| {
-                        workspace
-                            .inspector_node_id()
-                            .and_then(|node| workspace.explorer().title(node))
-                    })
-                    .map_or_else(|| "Check".to_owned(), |title| format!("Check · {title}"))
-            });
-        let thread = state.workspace.as_mut().unwrap().assistant_thread_mut(tab);
-        if thread.auto_title && thread.turns.is_empty() {
-            let title = default_check_title
-                .unwrap_or_else(|| {
-                    prompt
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(60)
-                        .collect::<String>()
-                })
-                .chars()
-                .take(60)
-                .collect::<String>();
-            if !title.is_empty() {
-                thread.title = title;
-                thread.auto_title = false;
-            }
+        let workspace = state.workspace.as_mut().unwrap();
+        if let Some((revision, range)) = selection_attachment_refresh
+            && let Some(attachment) = workspace
+                .assistant_thread_mut(tab)
+                .selection_attachment
+                .as_mut()
+        {
+            attachment.selected.revision = revision;
+            attachment.range = range;
         }
+        let conversation_id = workspace.assistant_thread_mut(tab).id.clone();
+        let context_title = target_id
+            .as_deref()
+            .and_then(|id| workspace.explorer().title(id))
+            .map(str::to_owned);
+        workspace.update_assistant_auto_title(
+            &conversation_id,
+            &prompt,
+            "",
+            context_title.as_deref(),
+        );
+        let thread = workspace.assistant_thread_mut(tab);
         let conversation_id = thread.id.clone();
         thread.next_request = thread.next_request.saturating_add(1);
         let request_id = thread.next_request;
@@ -14412,6 +15148,8 @@ impl NativeDesktop {
             note_origin,
             edit_origin: None,
         });
+        thread.record_prompt(&prompt);
+        thread.clear_draft();
         thread.error = None;
         state
             .workspace
@@ -14420,7 +15158,10 @@ impl NativeDesktop {
             .mark_assistant_history_touched();
         if let Err(error) = Self::queue_assistant_conversation(state) {
             let workspace = state.workspace.as_mut().unwrap();
-            workspace.assistant_thread_mut(tab).pending = None;
+            let thread = workspace.assistant_thread_mut(tab);
+            thread.pending = None;
+            thread.draft.clone_from(&prompt);
+            thread.draft_editor = iced::widget::text_editor::Content::with_text(&prompt);
             workspace.set_assistant_history_error(Some(error));
             return Task::none();
         }
@@ -14430,6 +15171,12 @@ impl NativeDesktop {
             .unwrap()
             .assistant_thread_mut(tab)
             .explicit_notes = None;
+        state
+            .workspace
+            .as_mut()
+            .unwrap()
+            .assistant_thread_mut(tab)
+            .follow_latest();
         let capability = state.project.window;
         let session = state.project.session;
         let request = parchmint_ui_api::AssistantWorkflowRequest {
@@ -14438,12 +15185,13 @@ impl NativeDesktop {
             target,
             context_scope,
             selected_text: selection_capture.map(|(selection, _)| selection),
+            selection_is_exclusive: selection_only,
             pinned_context,
             excluded_context,
             history,
-            include_notes: note_access.read || explicit_notes.is_some(),
+            include_notes: false,
             explicit_notes,
-            create_note: note_access.create,
+            create_note: false,
             live_documents: Vec::new(),
             edit_proposal: None,
         };
@@ -14739,6 +15487,12 @@ impl NativeDesktop {
                 continue;
             };
             expire_workspace_notifications(&mut state.notifications, now);
+            if state.assistant_history_debounce.due(now)
+                && let Err(error) = Self::queue_assistant_conversation(state)
+                && let Some(workspace) = state.workspace.as_mut()
+            {
+                workspace.set_assistant_history_error(Some(error));
+            }
             let due_spellchecks = state
                 .pending_spellchecks
                 .iter()
@@ -15083,6 +15837,7 @@ impl NativeDesktop {
                 retained_editor_sessions,
                 assistant_interaction_generation: 0,
                 pending_assistant_navigation: None,
+                assistant_history_debounce: AssistantHistoryDebounce::default(),
                 draft_initialization_succeeded: false,
                 draft_initialization_committed: false,
                 pending_hierarchy_rename_focus: None,
@@ -15401,6 +16156,9 @@ impl NativeDesktop {
     }
 
     fn close_window(&mut self, id: window::Id) -> Task<Message> {
+        if self.closing_windows.contains(&id) || self.github_warn_close(id) {
+            return Task::none();
+        }
         if let Some(NativeWindow::Project(state)) = self.windows.get(&id)
             && let Some(workspace) = state.workspace.as_ref()
         {
@@ -15508,6 +16266,7 @@ impl NativeDesktop {
             state.autosave.close_after_save = true;
             return Task::none();
         }
+        let github_recovery = self.github_is_recovering(id);
         let Some(NativeWindow::Project(state)) = self.windows.get_mut(&id) else {
             return Task::none();
         };
@@ -15524,7 +16283,11 @@ impl NativeDesktop {
         let is_clean = state.autosave.is_clean();
         let callbacks = Arc::clone(&self.callbacks);
         let persist = Self::workspace_persist_task(id, state);
-        let plans = match Self::projection_plans(state) {
+        let plans = match if github_recovery {
+            Ok(Vec::new())
+        } else {
+            Self::projection_plans(state)
+        } {
             Ok(plans) => plans,
             Err(error) => {
                 self.status = None;
@@ -15568,20 +16331,24 @@ impl NativeDesktop {
                                 .map_err(|error| error.to_string())?
                                 .transpose()?;
                         }
-                        let snapshot = ports
-                            .as_ref()
-                            .map(|ports| {
-                                let access = ports.access().map_err(|error| error.to_string())?;
-                                access
-                                    .snapshot(|query| query.snapshot())
-                                    .map_err(|error| error.to_string())?
-                                    .map_err(|error| error.to_string())
-                            })
-                            .transpose()?;
-                        let result = if is_clean && !has_plans {
+                        let result = if github_recovery || is_clean && !has_plans {
                             callbacks.close_clean_project(project)
                         } else {
                             callbacks.close_project(project)
+                        };
+                        // Only a window that stays open needs the projected state.
+                        // Keep the original close error if refreshing it also fails.
+                        let snapshot = if result.is_err() {
+                            ports.as_ref().and_then(|ports| {
+                                ports
+                                    .access()
+                                    .ok()?
+                                    .snapshot(|query| query.snapshot())
+                                    .ok()?
+                                    .ok()
+                            })
+                        } else {
+                            None
                         };
                         Ok(CloseCompletion { snapshot, result })
                     },
@@ -15593,6 +16360,7 @@ impl NativeDesktop {
     }
 
     fn finish_close(&mut self, id: window::Id) -> Task<Message> {
+        self.clear_github_window(id);
         self.closing_windows.remove(&id);
         if let Some(NativeWindow::Project(state)) = self.windows.get(&id)
             && let Some(workspace) = state.workspace.as_ref()
@@ -15616,10 +16384,13 @@ impl NativeDesktop {
             }
             None => {}
         };
+        // Persistence and failure handling are complete. Dismiss the native
+        // window before Iced releases its UI cache and graphics surface.
+        let close = window::set_mode(id, window::Mode::Hidden).chain(window::close(id));
         if self.windows.is_empty() {
-            Task::batch([window::close(id), iced::exit()])
+            close.chain(iced::exit())
         } else {
-            window::close(id)
+            close
         }
     }
 
@@ -16158,6 +16929,7 @@ fn launcher_surface(
     creating_project: bool,
     opening_project: bool,
     status: Option<String>,
+    github_window: Option<window::Id>,
 ) -> Element<'static, Message> {
     container(
         container(project_chooser_content(
@@ -16167,6 +16939,7 @@ fn launcher_surface(
             opening_project,
             status,
             false,
+            github_window,
         ))
         .padding(20)
         .max_width(600)
@@ -16184,6 +16957,7 @@ fn project_chooser_content(
     opening_project: bool,
     status: Option<String>,
     embedded: bool,
+    github_window: Option<window::Id>,
 ) -> Element<'static, Message> {
     let mut content = if embedded {
         column![]
@@ -16281,32 +17055,43 @@ fn project_chooser_content(
             if embedded { 14 } else { LAUNCHER_TITLE_SIZE },
             LauncherTextKind::Primary,
         ));
-        content = content.push(
-            row![
-                launcher_button(
-                    "Create Project",
-                    if embedded {
-                        ButtonKind::Secondary
-                    } else {
-                        ButtonKind::Primary
-                    }
-                )
-                .width(144)
-                .height(36)
-                .on_press_maybe((!opening_project).then_some(Message::ShowNewProject)),
-                if opening_project {
-                    launcher_button("Opening Project…", ButtonKind::Secondary)
-                        .width(128)
-                        .height(36)
+        let mut actions = row![
+            launcher_button(
+                "Create Project",
+                if embedded {
+                    ButtonKind::Secondary
                 } else {
-                    launcher_button("Open Project", ButtonKind::Secondary)
-                        .width(128)
-                        .height(36)
-                        .on_press(Message::ChooseOpenProject)
+                    ButtonKind::Primary
                 }
-            ]
-            .spacing(12)
-            .height(f32::from(LAUNCHER_ACTION_ROW_HEIGHT)),
+            )
+            .width(144)
+            .height(36)
+            .on_press_maybe((!opening_project).then_some(Message::ShowNewProject)),
+            if opening_project {
+                launcher_button("Opening Project…", ButtonKind::Secondary)
+                    .width(128)
+                    .height(36)
+            } else {
+                launcher_button("Open Project", ButtonKind::Secondary)
+                    .width(128)
+                    .height(36)
+                    .on_press(Message::ChooseOpenProject)
+            }
+        ];
+        if let Some(window) = github_window {
+            actions = actions.push(
+                launcher_button("Open from GitHub", ButtonKind::Secondary)
+                    .height(36)
+                    .on_press_maybe(
+                        (!opening_project)
+                            .then_some(Message::GitHub(window, github_workflow::Action::Open)),
+                    ),
+            );
+        }
+        content = content.push(
+            actions
+                .spacing(12)
+                .height(f32::from(LAUNCHER_ACTION_ROW_HEIGHT)),
         );
         if recent_projects.is_empty() {
             content = content.push(launcher_text(
@@ -16544,7 +17329,18 @@ fn suggested_directory_name(title: &str) -> String {
 
 fn assistant_history_answer(result: &parchmint_ui_api::AssistantWorkflowResult) -> String {
     let Some(report) = &result.check_report else {
-        return result.response.text.clone();
+        let mut answer = result.response.text.clone();
+        if !result.response.web_citations.is_empty() {
+            answer.push_str("\n\nEarlier source links (historical references):");
+            for source in result.response.web_citations.iter().take(8) {
+                answer.push_str(&format!(
+                    "\n{}: {}",
+                    source.title.chars().take(160).collect::<String>(),
+                    source.url.chars().take(2048).collect::<String>()
+                ));
+            }
+        }
+        return answer;
     };
     fn limited(text: &str, max: usize) -> String {
         let mut chars = text.chars();
@@ -16771,6 +17567,43 @@ fn strict_size_error(request: &NativeCaptureRequest, png: &NativeCapturePng) -> 
         })
 }
 
+/// Final authorization immediately before a Research passage replacement.
+fn validate_research_edit_snapshot(
+    target: &parchmint_ui_api::AssistantEditProposalTarget,
+    replacement: &str,
+    is_research: bool,
+    revision: u64,
+    plain_text: &str,
+) -> Result<(), String> {
+    if !is_research {
+        return Err("This edit can only change a document still in Research.".into());
+    }
+    if revision != target.revision {
+        return Err("The document changed. Request a new Research edit.".into());
+    }
+    parchmint_assistant_core::edit_proposal::validate_replacement(replacement, &target.original)
+        .map_err(|_| "The proposed replacement is invalid.")?;
+    let start = usize::try_from(target.start).map_err(|_| "The passage is invalid.")?;
+    let length = usize::try_from(
+        target
+            .end
+            .checked_sub(target.start)
+            .ok_or("The passage is invalid.")?,
+    )
+    .map_err(|_| "The passage is invalid.")?;
+    if length == 0
+        || length != target.original.chars().count()
+        || !plain_text
+            .chars()
+            .skip(start)
+            .take(length)
+            .eq(target.original.chars())
+    {
+        return Err("The passage changed. Request a new Research edit.".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -16791,6 +17624,111 @@ mod tests {
     use super::*;
 
     static APPEARANCE_STREAM_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn ask_mode_cannot_apply_an_older_research_proposal() {
+        let project = legacy_project(PathBuf::from("/tmp/research-mode.parchmint"), 295);
+        let (mut desktop, _) = NativeDesktop::boot(NativeDesktopStartup {
+            appearance: ResolvedAppearance::Light,
+            appearance_mode: AppearanceMode::System,
+            recent_projects: Vec::new(),
+            projects: vec![project.clone()],
+            locked_project: None,
+            capture: None,
+            callbacks: Arc::new(RecordingCallbacks::opening(NativeProjectOpenResult::Locked)),
+        });
+        let window = desktop.project_windows[&project.window];
+        let state = install_fixture_workspace(&mut desktop, window);
+        let workspace = state.workspace.as_mut().unwrap();
+        workspace.update(ProjectMessage::SelectAssistantTab(
+            crate::AssistantDockTab::Ask,
+        ));
+        let thread = workspace.assistant_thread_mut(crate::AssistantDockTab::Research);
+        let conversation_id = thread.id.clone();
+        let mut call = parchmint_assistant_api::ToolCall {
+            id: "edit".into(),
+            name: "edit_research_document".into(),
+            arguments: Default::default(),
+        };
+        call.arguments["source_id"] = "S1".into();
+        call.arguments["original"] = "Mara".into();
+        call.arguments["replacement"] = "Ivo".into();
+        let mut result = parchmint_ui_api::AssistantWorkflowResult {
+            response: parchmint_assistant_api::AssistantResponse {
+                text: "Preview".into(),
+                project_citations: Vec::new(),
+                unverified_project_citations: Vec::new(),
+                web_citations: Vec::new(),
+                tool_calls: vec![call],
+                usage: None,
+            },
+            check_report: None,
+            check_report_invalid: false,
+            context: Vec::new(),
+            context_truncated: false,
+            context_warnings: Vec::new(),
+            estimated_cost_micros: None,
+            estimated_period_total_micros: None,
+            usage_warning: None,
+            web_retrieved_at_unix_seconds: None,
+            provider_binding: "fixture".into(),
+            notes_derived: false,
+            history_document_ids: None,
+            edit_proposal_target: None,
+        };
+        result.edit_proposal_target = Some(parchmint_ui_api::AssistantEditProposalTarget {
+            document: parchmint_domain::DocumentId::from_bytes([2; 16]),
+            revision: 1,
+            start: 0,
+            end: 4,
+            original: "Mara".into(),
+        });
+        thread.turns.push(crate::project_workspace::AssistantTurn {
+            mode: crate::AssistantDockTab::Research,
+            question: "Edit".into(),
+            result,
+        });
+        let _ = NativeDesktop::apply_research_edit(window, state, &conversation_id, 0);
+        let thread = state
+            .workspace
+            .as_ref()
+            .unwrap()
+            .assistant_thread(crate::AssistantDockTab::Research)
+            .unwrap();
+        assert!(thread.turns[0].result.edit_proposal_target.is_some());
+        assert!(thread.error.is_none());
+    }
+
+    #[test]
+    fn research_apply_revalidates_section_revision_and_exact_passage() {
+        let target = parchmint_ui_api::AssistantEditProposalTarget {
+            document: parchmint_domain::DocumentId::from_bytes([2; 16]),
+            revision: 7,
+            start: 2,
+            end: 6,
+            original: "Mara".into(),
+        };
+        assert!(validate_research_edit_snapshot(&target, "Ivo", true, 7, "A Mara story").is_ok());
+        assert!(
+            validate_research_edit_snapshot(&target, "Ivo", false, 7, "A Mara story")
+                .unwrap_err()
+                .contains("Research")
+        );
+        assert!(
+            validate_research_edit_snapshot(&target, "Ivo", true, 8, "A Mara story")
+                .unwrap_err()
+                .contains("document changed")
+        );
+        assert!(
+            validate_research_edit_snapshot(&target, "Ivo", true, 7, "A Nora story")
+                .unwrap_err()
+                .contains("passage changed")
+        );
+        assert!(
+            validate_research_edit_snapshot(&target, "line\nnext", true, 7, "A Mara story")
+                .is_err()
+        );
+    }
 
     #[test]
     fn assistant_passage_validation_uses_scalar_offsets_and_exact_text() {
@@ -16874,6 +17812,7 @@ mod tests {
             web_retrieved_at_unix_seconds: None,
             provider_binding: "fixture".into(),
             notes_derived: false,
+            history_document_ids: None,
             edit_proposal_target: None,
         };
         let history = assistant_history_answer(&result);
@@ -17644,7 +18583,7 @@ mod tests {
             let mut simulator = Simulator::<Message>::with_size(
                 Settings::default(),
                 Size::new(900.0, 620.0),
-                launcher_surface(&[], &draft, true, opening, None),
+                launcher_surface(&[], &draft, true, opening, None, None),
             );
             assert!(simulator.find("Browse…").is_ok());
             simulator.click("Northbound").unwrap();
@@ -17947,6 +18886,146 @@ mod tests {
     }
 
     #[test]
+    fn assistant_model_catalog_matches_settings_draft_and_rejects_previous_provider() {
+        let project = legacy_project(PathBuf::from("/tmp/model-draft.parchmint"), 291);
+        let (mut desktop, _) = NativeDesktop::boot(NativeDesktopStartup {
+            appearance: ResolvedAppearance::Light,
+            appearance_mode: AppearanceMode::System,
+            recent_projects: Vec::new(),
+            projects: vec![project.clone()],
+            locked_project: None,
+            capture: None,
+            callbacks: Arc::new(RecordingCallbacks::opening(NativeProjectOpenResult::Locked)),
+        });
+        let window = desktop.project_windows[&project.window];
+        let state = install_fixture_workspace(&mut desktop, window);
+        let settings = state.workspace.as_mut().unwrap().assistant_settings_mut();
+        let saved = settings.saved_profile.clone();
+        let (previous_generation, _) = settings
+            .begin_model_catalog(true, false, Instant::now())
+            .unwrap();
+        settings.profile.provider = parchmint_preferences::AssistantProvider::Anthropic;
+        settings.profile.model.clear();
+        settings.dirty = true;
+        let draft = settings.profile.clone();
+        let (generation, _) = settings
+            .begin_model_catalog(true, false, Instant::now())
+            .unwrap();
+
+        let _ = desktop.update(Message::AssistantModelsFinished {
+            window,
+            session: project.session,
+            generation: previous_generation,
+            profile: saved.clone(),
+            result: Ok(vec!["previous-provider-model".into()]),
+        });
+        let NativeWindow::Project(state) = &desktop.windows[&window] else {
+            panic!("project")
+        };
+        assert!(
+            state
+                .workspace
+                .as_ref()
+                .unwrap()
+                .assistant_settings()
+                .models
+                .is_empty()
+        );
+
+        let _ = desktop.update(Message::AssistantModelsFinished {
+            window,
+            session: project.session,
+            generation,
+            profile: draft.clone(),
+            result: Ok(vec!["claude-choice".into()]),
+        });
+        let _ = desktop.update(Message::ProjectSurface {
+            window,
+            message: ProjectSurfaceMessage::Project(ProjectMessage::SetAssistantModel(
+                "claude-choice".into(),
+            )),
+        });
+        let NativeWindow::Project(state) = &desktop.windows[&window] else {
+            panic!("project")
+        };
+        let settings = state.workspace.as_ref().unwrap().assistant_settings();
+        assert_eq!(settings.models_profile.as_ref(), Some(&settings.profile));
+        assert_eq!(settings.profile.model, "claude-choice");
+        assert_eq!(settings.saved_profile, saved);
+        assert!(settings.dirty);
+        assert!(!settings.busy);
+        assert!(settings.models_error.is_none());
+    }
+
+    #[test]
+    fn assistant_model_save_completion_preserves_newer_settings_draft() {
+        let project = legacy_project(PathBuf::from("/tmp/model-save.parchmint"), 292);
+        let (mut desktop, _) = NativeDesktop::boot(NativeDesktopStartup {
+            appearance: ResolvedAppearance::Light,
+            appearance_mode: AppearanceMode::System,
+            recent_projects: Vec::new(),
+            projects: vec![project.clone()],
+            locked_project: None,
+            capture: None,
+            callbacks: Arc::new(RecordingCallbacks::opening(NativeProjectOpenResult::Locked)),
+        });
+        let window = desktop.project_windows[&project.window];
+        let state = install_fixture_workspace(&mut desktop, window);
+        let settings = state.workspace.as_mut().unwrap().assistant_settings_mut();
+        let expected = settings.saved_profile.clone();
+        settings.profile.model = "newer-draft-model".into();
+        settings.dirty = true;
+        let (generation, _) = settings
+            .begin_model_catalog(false, false, Instant::now())
+            .unwrap();
+        let mut saved = expected.clone();
+        saved.model = "selected-model".into();
+
+        let _ = desktop.update(Message::AssistantModelsFinished {
+            window,
+            session: project.session,
+            generation,
+            profile: expected.clone(),
+            result: Ok(vec!["other-model".into(), "selected-model".into()]),
+        });
+        let _ = desktop.update(Message::ProjectSurface {
+            window,
+            message: ProjectSurfaceMessage::Project(ProjectMessage::ChooseAssistantModel(
+                "selected-model".into(),
+            )),
+        });
+        let NativeWindow::Project(state) = &desktop.windows[&window] else {
+            panic!("project")
+        };
+        let settings = state.workspace.as_ref().unwrap().assistant_settings();
+        assert!(
+            settings.busy,
+            "chat selection saves immediately despite a dirty settings draft"
+        );
+        assert_eq!(settings.profile.model, "newer-draft-model");
+        assert_eq!(settings.saved_profile, expected);
+
+        let _ = desktop.update(Message::AssistantModelSelected {
+            window,
+            session: project.session,
+            expected,
+            result: Ok(saved.clone()),
+        });
+        let NativeWindow::Project(state) = &desktop.windows[&window] else {
+            panic!("project")
+        };
+        let settings = state.workspace.as_ref().unwrap().assistant_settings();
+        assert_eq!(settings.saved_profile, saved);
+        assert_eq!(settings.profile.model, "newer-draft-model");
+        assert_eq!(
+            settings.models.first().map(String::as_str),
+            Some("selected-model")
+        );
+        assert!(settings.dirty);
+        assert!(!settings.busy);
+    }
+
+    #[test]
     fn stale_proposal_completion_keeps_usage_warning() {
         use parchmint_assistant_api::{
             CheckCategory, CheckFinding, CheckScope, ContextPassage, ProjectSection,
@@ -18026,6 +19105,7 @@ mod tests {
             web_retrieved_at_unix_seconds: None,
             provider_binding: "fixture".into(),
             notes_derived: false,
+            history_document_ids: None,
             edit_proposal_target: Some(parchmint_ui_api::AssistantEditProposalTarget {
                 document,
                 revision: 1,
@@ -18123,6 +19203,7 @@ mod tests {
                 web_retrieved_at_unix_seconds: None,
                 provider_binding: "fixture".into(),
                 notes_derived: false,
+                history_document_ids: None,
                 edit_proposal_target: None,
             })
         };
@@ -18241,9 +19322,11 @@ mod tests {
         });
         let origin_window = desktop.project_windows[&origin.window];
         let other_window = desktop.project_windows[&other.window];
-        let mut expected = parchmint_preferences::AssistantPreferences::default();
-        expected.authentication = parchmint_preferences::AssistantAuthentication::ChatGptPlan;
-        expected.chatgpt_credential_reference = Some("test-connection".into());
+        let expected = parchmint_preferences::AssistantPreferences {
+            authentication: parchmint_preferences::AssistantAuthentication::ChatGptPlan,
+            chatgpt_credential_reference: Some("test-connection".into()),
+            ..Default::default()
+        };
         desktop.assistant_preferences = expected.clone();
         let state = install_fixture_workspace(&mut desktop, other_window);
         state
@@ -18263,7 +19346,9 @@ mod tests {
             edit_generation: 0,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             profile: Some(disconnected.clone()),
-            result: Err("Remote revocation failed; local connection removed".into()),
+            result: Box::new(Err(
+                "Remote revocation failed; local connection removed".into()
+            )),
         });
         assert_eq!(desktop.assistant_preferences, disconnected);
         let NativeWindow::Project(state) = &desktop.windows[&other_window] else {
@@ -18342,6 +19427,7 @@ mod tests {
                 web_retrieved_at_unix_seconds: None,
                 provider_binding: "fixture-provider".into(),
                 notes_derived: false,
+                history_document_ids: None,
                 edit_proposal_target: None,
             })
         };
@@ -18421,7 +19507,7 @@ mod tests {
             capability: project.window,
             session: project.session,
             tab: crate::AssistantDockTab::Ask,
-            conversation_id,
+            conversation_id: conversation_id.clone(),
             request_id: 6,
             result: Err("Timeout".into()),
         });
@@ -18443,6 +19529,45 @@ mod tests {
                 .interrupted_prompts
                 .contains(&"Submitted question".to_owned())
         );
+        // The author may type the same question again while the first answer runs.
+        // Completion must never erase that new draft, even when the strings match.
+        let NativeWindow::Project(state) = desktop.windows.get_mut(&window).unwrap() else {
+            panic!("project")
+        };
+        let thread = state
+            .workspace
+            .as_mut()
+            .unwrap()
+            .assistant_thread_mut(crate::AssistantDockTab::Ask);
+        thread.draft = "Repeated question".into();
+        thread.pending = Some(crate::project_workspace::AssistantPending {
+            mode: crate::AssistantDockTab::Ask,
+            id: 7,
+            prompt: "Repeated question".into(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            note_origin: None,
+            edit_origin: None,
+        });
+        let _ = desktop.update(Message::AssistantFinished {
+            window,
+            capability: project.window,
+            session: project.session,
+            tab: crate::AssistantDockTab::Ask,
+            conversation_id,
+            request_id: 7,
+            result: result(),
+        });
+        let NativeWindow::Project(state) = &desktop.windows[&window] else {
+            panic!("project")
+        };
+        let thread = state
+            .workspace
+            .as_ref()
+            .unwrap()
+            .assistant_thread(crate::AssistantDockTab::Ask)
+            .unwrap();
+        assert_eq!(thread.draft, "Repeated question");
+        assert_eq!(thread.turns.len(), 1);
     }
 
     #[test]
@@ -21649,6 +22774,7 @@ mod tests {
                 false,
                 false,
                 Some(expected.clone()),
+                None,
             ),
         );
         assert!(simulator.find(expected.as_str()).is_ok());
