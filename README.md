@@ -4,6 +4,10 @@
 keeps projects in ordinary local files and records save history without an
 online account.
 
+![In ParchMint, a writer attaches a lore document to Ask, opens the passage cited in the reply, and turns the conversation into a Research note before syncing the project.](docs/assets/parchmint-tour.gif)
+
+Recorded in [ParchMint 0.2.1](https://github.com/pmarathe25/ParchMint/commit/2d9c26b2568da4d799c682926b0a69aea645229a) with a sample project and scripted AI replies. [Set up the assistant](docs/user-guide.md#use-the-assistant).
+
 ## Install
 
 Download a Windows MSI, macOS DMG, or Linux DEB from
