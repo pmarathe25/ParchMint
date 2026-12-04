@@ -296,46 +296,10 @@ jobs:
   apt_repository:
     name: Publish signed APT repository
     needs: publish
-    runs-on: ubuntu-24.04
-    concurrency:
-      group: github-pages
-      cancel-in-progress: false
     permissions:
+      actions: read
       contents: read
       pages: write
       id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Download the published Linux package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          if [ "$latest" != "$RELEASE_TAG" ]; then
-            echo "Refusing to replace APT repository: $RELEASE_TAG is not the latest release ($latest)." >&2
-            exit 1
-          fi
-          mkdir -p release
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir release \
-            --pattern '*-linux-x86_64.deb' --pattern '*-linux-x86_64.deb.sha256'
-          (cd release && sha256sum --check ./*.sha256)
-      - name: Build and verify signed APT repository
-        env:
-          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
-          APT_SIGNING_PASSPHRASE: ${{ secrets.APT_SIGNING_PASSPHRASE }}
-          APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y apt-utils
-          bash packaging/build_apt_repository.sh release site
-      - uses: actions/upload-pages-artifact@v4
-        with:
-          path: site
-      - name: Deploy APT repository
-        id: deployment
-        uses: actions/deploy-pages@v4
+    uses: ./.github/workflows/apt-pages.yml
+    secrets: inherit

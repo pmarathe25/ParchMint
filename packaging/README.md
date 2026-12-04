@@ -59,38 +59,6 @@ removes the certificate. Hardware-backed or cloud certificates need a compatible
 provider-specific signing integration instead. Signed builds can still encounter
 SmartScreen reputation checks.
 
-APT authenticates repository metadata, not individual DEB signatures. After a
-GitHub release is published, CI builds a signed APT repository containing the
-latest Linux package and deploys it to GitHub Pages. The APT job rejects a rerun
-for an older release. It is a separate deployment: an APT failure does not undo
-an already published GitHub release; rerun the tagged CI workflow after fixing it.
-
-### Configure the APT repository
-
-1. In repository **Settings → Pages → Build and deployment**, select **GitHub
-   Actions** as the source. Allow version tags to deploy to the `github-pages`
-   environment if deployment restrictions are configured.
-2. On a trusted machine with GnuPG, create a dedicated signing key with
-   `gpg --full-generate-key`. Choose RSA, at least 3072 bits, a passphrase, and
-   an appropriate expiry. Keep a secure backup of the private key and passphrase.
-3. Run `gpg --list-secret-keys --keyid-format long` and record the full primary
-   fingerprint. Verify and publish this fingerprint independently of GitHub
-   Pages so users can authenticate the public key before trusting it.
-4. In **Settings → Secrets and variables → Actions**, add repository secrets
-   `APT_SIGNING_KEY` (the ASCII-armored private key, including its signing
-   subkey if used) and `APT_SIGNING_PASSPHRASE`. Set repository variable
-   `APT_SIGNING_FINGERPRINT` to the full 40-character primary fingerprint,
-   without spaces. For example, with GitHub CLI authenticated to this repository,
-   `gpg --armor --export-secret-keys FINGERPRINT | gh secret set APT_SIGNING_KEY`
-   sends the key directly to GitHub. Set the passphrase with
-   `gh secret set APT_SIGNING_PASSPHRASE` and enter it at the prompt. Do not put
-   either secret in source control or chat.
-5. After the signing credentials for all three platforms are configured, publish
-   a tagged release. The APT job verifies both metadata signatures before Pages
-   deployment. The archive contains only the latest release; updates replace the
-   previous package. Key rotation requires communicating and installing a new
-   trusted key before changing this configuration.
-
 For a local notarized distribution build,
 set `PARCHMINT_MACOS_SIGNING_IDENTITY` to your installed Developer ID identity,
 `PARCHMINT_MACOS_NOTARY_PROFILE` to a `notarytool` keychain profile, and
@@ -100,6 +68,27 @@ ticket before calculating its checksum. See [Apple's distribution guide](https:/
 
 The Windows executable, application windows, and all native packages use the
 icons in `packaging/icons`, converted from the supplied ParchMint artwork.
+
+## Publish the signed APT repository
+
+GitHub Pages serves the latest release's Linux package and its signed APT
+metadata. The release workflow deploys it after publishing. To deploy an
+existing release or retry a failed deployment, run **Publish APT repository**
+from the Actions tab on `main`. Both entry points fetch the current latest
+release. A deployment failure leaves the GitHub release available.
+
+1. Set **Settings → Pages → Build and deployment → Source** to **GitHub
+   Actions**. Allow `main` and release tags to deploy to the `github-pages`
+   environment if deployment restrictions are configured.
+2. Create a dedicated OpenPGP signing key and keep a protected backup. Add the
+   ASCII-armored secret key and its passphrase as secrets in the `github-pages` environment. Use
+   `APT_SIGNING_KEY` and `APT_SIGNING_PASSPHRASE`. Set the environment variable
+   `APT_SIGNING_FINGERPRINT` to the primary key's full 40-character fingerprint
+   without spaces.
+3. Publish the fingerprint in the installation guide. Before changing the
+   signing key, distribute the new public key and fingerprint to users.
+4. Deploy the archive and follow the installation guide on Ubuntu 24.04 to
+   confirm that APT accepts the signature and installs ParchMint.
 
 ## Prepare the host
 

@@ -37,21 +37,23 @@ To remove ParchMint, move it from Applications to the Trash.
 
 ## Linux
 
-For automatic updates, use the signed APT repository after it has been published.
-Download the public key from `https://pmarathe25.github.io/ParchMint/parchmint-archive-key.asc`
-and verify its fingerprint against a trusted, independently provided ParchMint
-fingerprint before installing it as `/etc/apt/keyrings/parchmint.asc`. Then add:
+Use the signed APT repository for automatic updates once it is deployed.
+Download the [archive public key](https://pmarathe25.github.io/ParchMint/parchmint-archive-key.asc)
+and check its primary fingerprint with `gpg --show-keys --fingerprint parchmint-archive-key.asc`.
+Before adding the key, confirm that the fingerprint is
+`5CE5 14C6 F3AF AE50 EFC5 1C1C 40F5 7E18 FAB6 B185`.
 
-```text
-deb [arch=amd64 signed-by=/etc/apt/keyrings/parchmint.asc] https://pmarathe25.github.io/ParchMint stable main
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo install -m 0644 parchmint-archive-key.asc /etc/apt/keyrings/parchmint.asc
+echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/parchmint.asc] https://pmarathe25.github.io/ParchMint stable main' |
+  sudo tee /etc/apt/sources.list.d/parchmint.list
+sudo apt update
+sudo apt install parchmint
 ```
 
-to a file such as `/etc/apt/sources.list.d/parchmint.list`, and run
-`sudo apt update` followed by `sudo apt install parchmint`. Do not trust a key
-solely because it was downloaded from the same site as the repository.
-
-Alternatively, from the download folder, install the standalone DEB and its
-dependencies. Substitute your downloaded filename:
+For a standalone download, use `apt` to install the package and its dependencies.
+Substitute your downloaded filename:
 
 ```sh
 sudo apt install ./ParchMint-0.1.1-linux-x86_64.deb
