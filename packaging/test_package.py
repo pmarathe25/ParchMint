@@ -76,13 +76,15 @@ class PackageTests(unittest.TestCase):
                     configure()
             run.assert_not_called()
 
-    def test_macos_seals_the_completed_bundle_before_building_the_image(self):
+    @mock.patch.object(Path, "symlink_to", autospec=True)
+    def test_macos_seals_the_completed_bundle_before_building_the_image(self, symlink):
         with tempfile.TemporaryDirectory() as temporary, mock.patch.dict("os.environ", {}, clear=True):
             staged = Path(temporary) / "payload"
             staged.mkdir()
             output = Path(temporary) / "release.dmg"
             with mock.patch("package.subprocess.run") as run:
                 macos_package(staged, output)
+            symlink.assert_called_once_with(staged / "Applications", "/Applications", target_is_directory=True)
             commands = [call.args[0] for call in run.call_args_list]
             self.assertEqual(commands[0][:2], ["xattr", "-cr"])
             self.assertEqual(commands[1][:4], ["codesign", "--force", "--sign", "-"])
@@ -90,7 +92,8 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(commands[3][:2], ["hdiutil", "create"])
             self.assertEqual(commands[4][:2], ["hdiutil", "verify"])
 
-    def test_distribution_requires_signing_and_staples_only_after_notarization(self):
+    @mock.patch.object(Path, "symlink_to", autospec=True)
+    def test_distribution_requires_signing_and_staples_only_after_notarization(self, symlink):
         with tempfile.TemporaryDirectory() as temporary, mock.patch.dict("os.environ", {
             "PARCHMINT_REQUIRE_NOTARIZATION": "1",
         }, clear=True):
@@ -101,11 +104,13 @@ class PackageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     macos_package(staged, output)
                 run.assert_not_called()
+                symlink.assert_not_called()
             with mock.patch.dict("os.environ", {
                 "PARCHMINT_MACOS_SIGNING_IDENTITY": "Developer ID Application: Test",
                 "PARCHMINT_MACOS_NOTARY_PROFILE": "test-profile",
             }), mock.patch("package.subprocess.run") as run:
                 macos_package(staged, output)
+            symlink.assert_called_once_with(staged / "Applications", "/Applications", target_is_directory=True)
             commands = [call.args[0] for call in run.call_args_list]
             self.assertIn("--options", commands[1])
             self.assertEqual(commands[-3][:3], ["xcrun", "notarytool", "submit"])
