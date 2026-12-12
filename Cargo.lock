@@ -3586,6 +3586,7 @@ dependencies = [
 name = "parchmint-project-fs"
 version = "0.2.1"
 dependencies = [
+ "libc",
  "parchmint-project-format",
  "parchmint-project-repository",
  "sha2 0.11.0",

@@ -204,8 +204,7 @@ impl NativeProjectFileSystem {
         if checked.identity == FileIdentity::MISSING {
             return Err(FsError::Missing { path: checked.path });
         }
-        let file = File::open(&checked.path)
-            .map_err(|error| FsError::io("open canonical resource", &checked.path, error))?;
+        let file = open_checked_resource(&checked, "open canonical resource")?;
         if checked.identity.length > limit {
             return Err(FsError::Corrupt {
                 path: checked.path,
@@ -300,8 +299,11 @@ impl ProjectFileSystem for NativeProjectFileSystem {
         if checked.identity == FileIdentity::MISSING {
             return Err(FsError::Missing { path: checked.path });
         }
-        fs::read(&checked.path)
-            .map_err(|error| FsError::io("read canonical resource", checked.path, error))
+        let mut file = open_checked_resource(&checked, "read canonical resource")?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| FsError::io("read canonical resource", checked.path, error))?;
+        Ok(bytes)
     }
 
     fn transaction_records(
@@ -398,7 +400,7 @@ fn acquire_lock(
         .metadata()
         .map_err(|error| FsError::io("inspect open lock", &lock_path, error))?;
     if !same_file_node(
-        file_identity_from_metadata(&opened),
+        opened_identity(&file, &lock_path)?,
         file_identity(&lock_path)?,
     ) || !opened.is_file()
         || is_link(&opened)
@@ -481,12 +483,8 @@ fn verify_lock_owner(root: &ProjectRootCapability) -> Result<(), FsError> {
 }
 
 fn verify_root(root: &ProjectRootCapability) -> Result<(), FsError> {
-    let metadata = fs::symlink_metadata(&root.path)
-        .map_err(|error| FsError::io("inspect project root", &root.path, error))?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || !same_file_node(file_identity_from_metadata(&metadata), root.identity)
-    {
+    let current = file_identity(&root.path)?;
+    if current.kind != 1 || !same_file_node(current, root.identity) {
         return Err(FsError::UnsafePath {
             path: root.path.display().to_string(),
         });
@@ -611,6 +609,41 @@ impl FileIdentity {
     };
 }
 
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Result<FileIdentity, FsError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    match OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => opened_identity(&file, path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(FileIdentity::MISSING),
+        Err(error) => Err(FsError::io("inspect file identity", path, error)),
+    }
+}
+
+fn opened_identity(file: &File, path: &Path) -> Result<FileIdentity, FsError> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| FsError::io("inspect open file", path, error))?;
+    let identity = file_identity_from_metadata(&metadata);
+    #[cfg(windows)]
+    let identity = {
+        let info = winapi_util::file::information(file)
+            .map_err(|error| FsError::io("inspect file index", path, error))?;
+        FileIdentity {
+            platform_a: info.volume_serial_number(),
+            platform_b: info.file_index(),
+            ..identity
+        }
+    };
+    Ok(identity)
+}
+
+#[cfg(not(windows))]
 fn file_identity(path: &Path) -> Result<FileIdentity, FsError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(file_identity_from_metadata(&metadata)),
@@ -895,6 +928,37 @@ fn recheck_target(target: &CheckedTarget) -> Result<(), FsError> {
         });
     }
     Ok(())
+}
+
+fn open_checked_resource(target: &CheckedTarget, operation: &'static str) -> Result<File, FsError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(&target.path)
+        .map_err(|error| FsError::io(operation, &target.path, error))?;
+    let opened_identity = opened_identity(&file, &target.path)?;
+    let has_stable_identity = opened_identity.platform_a != 0 || opened_identity.platform_b != 0;
+    if !has_stable_identity
+        || opened_identity.kind != 2
+        || !same_file_node(opened_identity, target.identity)
+    {
+        return Err(FsError::UnsafePath {
+            path: target.relative.to_string(),
+        });
+    }
+    recheck_parent(target)?;
+    Ok(file)
 }
 
 /// The data needed to create and flush one temporary file beside its target.
@@ -1301,9 +1365,7 @@ fn persist_transaction(
             let backup_relative = if file.target.identity == FileIdentity::MISSING {
                 None
             } else {
-                let source = File::open(&file.target.path).map_err(|error| {
-                    FsError::io("read transaction backup", &file.target.path, error)
-                })?;
+                let source = open_checked_resource(&file.target, "read transaction backup")?;
                 let backup_path = directory.join(format!("backup-{ordinal}"));
                 copy_to_new_synced(&backup_path, source)?;
                 Some(relative_from_root(root, &backup_path)?)
@@ -1321,8 +1383,7 @@ fn persist_transaction(
             let backup_relative = if target.identity == FileIdentity::MISSING {
                 None
             } else {
-                let source = File::open(&target.path)
-                    .map_err(|error| FsError::io("read deletion backup", &target.path, error))?;
+                let source = open_checked_resource(&target, "read deletion backup")?;
                 let backup_path = directory.join(format!("backup-{}", temporary.len() + offset));
                 copy_to_new_synced(&backup_path, source)?;
                 Some(relative_from_root(root, &backup_path)?)
@@ -1669,8 +1730,7 @@ fn target_hash(
     match target {
         Ok(target) if target.identity != FileIdentity::MISSING => {
             let mut hash = Sha256::new();
-            let mut file = File::open(&target.path)
-                .map_err(|error| FsError::io("open transaction target", &target.path, error))?;
+            let mut file = open_checked_resource(&target, "open transaction target")?;
             let mut buffer = [0; 8192];
             loop {
                 match file.read(&mut buffer) {
@@ -1781,7 +1841,10 @@ fn restore_old_generation<F: AtomicFileOps>(
             if backup.identity == FileIdentity::MISSING {
                 return Err(WriteError::Stale);
             }
-            let bytes = fs::read(&backup.path).map_err(|error| {
+            let mut source =
+                open_checked_resource(&backup, "read recovery backup").map_err(map_write_error)?;
+            let mut bytes = Vec::new();
+            source.read_to_end(&mut bytes).map_err(|error| {
                 map_write_error(FsError::io("read recovery backup", &backup.path, error))
             })?;
             let target = checked_target(root, &item.relative, true).map_err(map_write_error)?;
@@ -1824,7 +1887,10 @@ fn restore_old_generation<F: AtomicFileOps>(
         if backup.identity == FileIdentity::MISSING {
             return Err(WriteError::Stale);
         }
-        let bytes = fs::read(&backup.path).map_err(|error| {
+        let mut source = open_checked_resource(&backup, "read deletion recovery backup")
+            .map_err(map_write_error)?;
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes).map_err(|error| {
             map_write_error(FsError::io(
                 "read deletion recovery backup",
                 &backup.path,
@@ -2267,5 +2333,78 @@ mod lock_tests {
         drop(new_lease);
         drop(retained_handle);
         fs::remove_dir_all(path).expect("remove test root");
+    }
+}
+
+#[cfg(test)]
+mod resource_read_tests {
+    use super::*;
+
+    #[test]
+    fn checked_resource_open_pins_the_file_and_parent() {
+        let path = fs::canonicalize(std::env::temp_dir())
+            .expect("resolve temporary directory")
+            .join(format!(
+                "parchmint-resource-race-{}-{}",
+                std::process::id(),
+                next_unique_id()
+            ));
+        let files = NativeProjectFileSystem::new();
+        let (root, lease) = files
+            .create_root(UntrustedProjectPath::new(&path))
+            .expect("create locked root");
+        let manuscript = path.join("manuscript");
+        fs::create_dir(&manuscript).expect("create canonical parent");
+        fs::write(manuscript.join("chapter.html"), b"project chapter")
+            .expect("write canonical resource");
+        let relative = CanonicalRelativePath::parse("manuscript/chapter.html")
+            .expect("parse canonical resource path");
+        assert_eq!(
+            files
+                .read(&root, &relative)
+                .expect("read canonical resource"),
+            b"project chapter"
+        );
+        let checked = checked_target(&root, &relative, false).expect("validate canonical resource");
+        let outside = path.parent().expect("test root has a parent").join(format!(
+            "parchmint-outside-resource-{}-{}",
+            std::process::id(),
+            next_unique_id()
+        ));
+        fs::write(&outside, b"outside secret").expect("write outside resource");
+        let retained = path.join("retained-chapter.html");
+        fs::hard_link(manuscript.join("chapter.html"), &retained)
+            .expect("retain validated resource node");
+        fs::remove_file(manuscript.join("chapter.html")).expect("remove validated resource name");
+        fs::hard_link(&outside, manuscript.join("chapter.html"))
+            .expect("replace validated resource with outside node");
+
+        assert!(matches!(
+            open_checked_resource(&checked, "open test resource"),
+            Err(FsError::UnsafePath { .. })
+        ));
+
+        fs::remove_file(manuscript.join("chapter.html")).expect("remove outside node");
+        fs::hard_link(&retained, manuscript.join("chapter.html"))
+            .expect("restore validated resource node");
+        let checked_parent =
+            checked_target(&root, &relative, false).expect("validate restored resource");
+        let original_manuscript = path.join("original-manuscript");
+        fs::rename(&manuscript, &original_manuscript).expect("move validated parent");
+        fs::create_dir(&manuscript).expect("replace validated parent");
+        fs::hard_link(
+            original_manuscript.join("chapter.html"),
+            manuscript.join("chapter.html"),
+        )
+        .expect("install validated resource node in replacement parent");
+
+        assert!(matches!(
+            open_checked_resource(&checked_parent, "open test resource"),
+            Err(FsError::UnsafePath { .. })
+        ));
+
+        drop(lease);
+        fs::remove_dir_all(path).expect("remove test root");
+        fs::remove_file(outside).expect("remove outside resource");
     }
 }
