@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
         Mutex,
@@ -39,6 +39,8 @@ const FRAME_VERSION: u16 = 1;
 const JOURNAL_HEADER_LEN: usize = 56;
 const SNAPSHOT_HEADER_LEN: usize = 48;
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+/// Largest aggregate journal accepted for automatic recovery inspection.
+pub const MAX_JOURNAL_BYTES: usize = 256 * 1024 * 1024;
 const INTENT_STORE_VERSION: u32 = 1;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -165,9 +167,27 @@ impl FsRecoveryJournal {
     }
 
     fn read_journal(&self) -> Result<Vec<StoredFrame>, RecoveryError> {
-        Ok(decode_journal(
-            &self.read_file(JOURNAL_FILE, "read journal")?,
-        ))
+        let path = self.checked_file(JOURNAL_FILE)?;
+        let before = file_identity(&path).map_err(|error| recovery_io("read journal", error))?;
+        let file = File::open(&path).map_err(|error| recovery_io("read journal", error))?;
+        if file_identity_from_file(&file).map_err(|error| recovery_io("read journal", error))?
+            != before
+        {
+            return Err(unsafe_recovery_path(&path));
+        }
+        if file
+            .metadata()
+            .map_err(|error| recovery_io("read journal", error))?
+            .len()
+            > MAX_JOURNAL_BYTES as u64
+        {
+            return Err(journal_size_error("read journal"));
+        }
+        let frames = decode_journal(BufReader::new(file));
+        if file_identity(&path).map_err(|error| recovery_io("read journal", error))? != before {
+            return Err(unsafe_recovery_path(&path));
+        }
+        frames
     }
 
     fn append_frame(&self, bytes: &[u8]) -> Result<(), RecoveryError> {
@@ -183,6 +203,13 @@ impl FsRecoveryJournal {
             != before
         {
             return Err(unsafe_recovery_path(&path));
+        }
+        let current_len = file
+            .metadata()
+            .map_err(|error| recovery_io("append journal", error))?
+            .len();
+        if current_len.saturating_add(bytes.len() as u64) > MAX_JOURNAL_BYTES as u64 {
+            return Err(journal_size_error("append journal"));
         }
         file.write_all(bytes)
             .map_err(|error| recovery_io("append journal", error))?;
@@ -564,60 +591,77 @@ fn encode_journal_frame(batch: &RecoveryBatch) -> Result<Vec<u8>, RecoveryError>
     Ok(frame)
 }
 
-fn decode_journal(bytes: &[u8]) -> Vec<StoredFrame> {
+fn decode_journal(mut reader: impl Read) -> Result<Vec<StoredFrame>, RecoveryError> {
     let mut frames = Vec::new();
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let remaining = &bytes[offset..];
-        if remaining.len() < JOURNAL_HEADER_LEN {
+    let mut total_bytes = 0;
+    loop {
+        let mut header = [0; JOURNAL_HEADER_LEN];
+        let header_len = read_journal_chunk(&mut reader, &mut header, &mut total_bytes)?;
+        if header_len == 0 {
+            break;
+        }
+        if header_len < JOURNAL_HEADER_LEN {
             frames.push(StoredFrame {
                 record: RecoveryRecord::Truncated {
-                    project_revision: partial_project_revision(remaining),
+                    project_revision: partial_project_revision(&header[..header_len]),
                 },
-                raw: remaining.to_vec(),
+                raw: header[..header_len].to_vec(),
             });
             break;
         }
-        let project_revision = Some(ProjectRevision::from(read_u64(&remaining[16..24])));
-        if &remaining[..4] != JOURNAL_MAGIC {
+        let project_revision = Some(ProjectRevision::from(read_u64(&header[16..24])));
+        if &header[..4] != JOURNAL_MAGIC {
             frames.push(StoredFrame {
                 record: RecoveryRecord::Mismatched {
                     project_revision,
                     reason: "frame magic failed".into(),
                 },
-                raw: remaining.to_vec(),
+                raw: header.to_vec(),
             });
             break;
         }
-        let payload_len_u64 = read_u64(&remaining[8..16]);
+        let payload_len_u64 = read_u64(&header[8..16]);
         let Ok(payload_len) = usize::try_from(payload_len_u64) else {
-            frames.push(oversized_frame(project_revision, remaining));
+            frames.push(oversized_frame(project_revision, header.to_vec()));
             break;
         };
         if payload_len > MAX_RECORD_BYTES {
-            frames.push(oversized_frame(project_revision, remaining));
+            frames.push(oversized_frame(project_revision, header.to_vec()));
             break;
         }
         let Some(frame_len) = JOURNAL_HEADER_LEN.checked_add(payload_len) else {
-            frames.push(oversized_frame(project_revision, remaining));
+            frames.push(oversized_frame(project_revision, header.to_vec()));
             break;
         };
-        if remaining.len() < frame_len {
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(frame_len)
+            .map_err(|error| RecoveryError::Storage {
+                operation: "read journal",
+                reason: format!("could not allocate recovery frame: {error}"),
+            })?;
+        raw.extend_from_slice(&header);
+        raw.resize(frame_len, 0);
+        let payload_bytes = read_journal_chunk(
+            &mut reader,
+            &mut raw[JOURNAL_HEADER_LEN..],
+            &mut total_bytes,
+        )?;
+        if payload_bytes < payload_len {
+            raw.truncate(JOURNAL_HEADER_LEN + payload_bytes);
             frames.push(StoredFrame {
                 record: RecoveryRecord::Truncated { project_revision },
-                raw: remaining.to_vec(),
+                raw,
             });
             break;
         }
-        let raw = remaining[..frame_len].to_vec();
-        let payload = &remaining[JOURNAL_HEADER_LEN..frame_len];
-        let version = read_u16(&remaining[4..6]);
+        let payload = &raw[JOURNAL_HEADER_LEN..];
+        let version = read_u16(&header[4..6]);
         let record = if version != FRAME_VERSION {
             RecoveryRecord::UnknownVersion {
                 project_revision,
                 version: format!("parchmint.recovery-frame/v{version}"),
             }
-        } else if remaining[24..56] != Sha256::digest(payload)[..] {
+        } else if header[24..56] != Sha256::digest(payload)[..] {
             RecoveryRecord::Mismatched {
                 project_revision,
                 reason: "frame checksum failed".into(),
@@ -626,9 +670,38 @@ fn decode_journal(bytes: &[u8]) -> Vec<StoredFrame> {
             decode_recovery_payload(payload, project_revision)
         };
         frames.push(StoredFrame { record, raw });
-        offset += frame_len;
     }
-    frames
+    Ok(frames)
+}
+
+fn read_journal_chunk(
+    reader: &mut impl Read,
+    output: &mut [u8],
+    total_bytes: &mut usize,
+) -> Result<usize, RecoveryError> {
+    let mut read = 0;
+    while read < output.len() {
+        if *total_bytes == MAX_JOURNAL_BYTES {
+            let mut extra = [0];
+            match reader.read(&mut extra) {
+                Ok(0) => return Ok(read),
+                Ok(_) => return Err(journal_size_error("read journal")),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(recovery_io("read journal", error)),
+            }
+        }
+        let allowed = (MAX_JOURNAL_BYTES - *total_bytes).min(output.len() - read);
+        match reader.read(&mut output[read..read + allowed]) {
+            Ok(0) => return Ok(read),
+            Ok(count) => {
+                read += count;
+                *total_bytes += count;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(recovery_io("read journal", error)),
+        }
+    }
+    Ok(read)
 }
 
 fn decode_recovery_payload(
@@ -665,13 +738,13 @@ fn decode_recovery_payload(
     }
 }
 
-fn oversized_frame(project_revision: Option<ProjectRevision>, raw: &[u8]) -> StoredFrame {
+fn oversized_frame(project_revision: Option<ProjectRevision>, raw: Vec<u8>) -> StoredFrame {
     StoredFrame {
         record: RecoveryRecord::Mismatched {
             project_revision,
             reason: "frame length exceeds the supported limit".into(),
         },
-        raw: raw.to_vec(),
+        raw,
     }
 }
 
@@ -696,7 +769,7 @@ fn validated_batches(frames: &[StoredFrame]) -> Result<Vec<RecoveryBatch>, Recov
 }
 
 fn validated_record_count(bytes: &[u8]) -> Result<usize, RecoveryError> {
-    let frames = decode_journal(bytes);
+    let frames = decode_journal(io::Cursor::new(bytes))?;
     validated_batches(&frames)?;
     Ok(frames.len())
 }
@@ -1528,6 +1601,13 @@ fn recovery_io(operation: &'static str, error: impl std::fmt::Display) -> Recove
     RecoveryError::Storage {
         operation,
         reason: error.to_string(),
+    }
+}
+
+fn journal_size_error(operation: &'static str) -> RecoveryError {
+    RecoveryError::Storage {
+        operation,
+        reason: "journal exceeds the maximum total size".into(),
     }
 }
 
