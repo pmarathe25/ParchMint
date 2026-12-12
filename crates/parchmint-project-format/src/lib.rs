@@ -33,6 +33,9 @@ use sha2::{Digest, Sha256};
 const FORMAT_CONTROL_V1: &[u8] = b"1\n";
 const FORMAT_CONTROL_V2: &[u8] = b"2\n";
 const ANNOTATION_SCHEMA_V1: &str = "parchmint.annotation-sidecar/v1";
+// Parsed trees are also consumed by small recursive editing and merge helpers,
+// so keep their maximum depth conservatively below the native stack limit.
+const MAX_HTML_NESTING_DEPTH: usize = 128;
 
 /// Stable identity assigned to a document in a manifest without a structure
 /// extension. History and project opening must use the same legacy mapping.
@@ -3355,7 +3358,17 @@ fn append_suffix_to_first_matching_document_title(
 }
 
 fn collect_document_text(nodes: &[HtmlNode], output: &mut String) {
-    for node in nodes {
+    enum Visit<'a> {
+        Node(&'a HtmlNode),
+        EndBoundary,
+    }
+
+    let mut pending = nodes.iter().rev().map(Visit::Node).collect::<Vec<_>>();
+    while let Some(visit) = pending.pop() {
+        let Visit::Node(node) = visit else {
+            output.push(' ');
+            continue;
+        };
         match node {
             HtmlNode::Text(text) => output.push_str(text),
             HtmlNode::Element { tag, children, .. } => {
@@ -3365,11 +3378,9 @@ fn collect_document_text(nodes: &[HtmlNode], output: &mut String) {
                 );
                 if boundary {
                     output.push(' ');
+                    pending.push(Visit::EndBoundary);
                 }
-                collect_document_text(children, output);
-                if boundary {
-                    output.push(' ');
-                }
+                pending.extend(children.iter().rev().map(Visit::Node));
             }
         }
     }
@@ -3460,6 +3471,11 @@ fn parse_html(html: &str) -> Result<Vec<HtmlNode>, FormatError> {
                 "non-void elements must use explicit end tags".into(),
             ));
         } else {
+            if stack.len() >= MAX_HTML_NESTING_DEPTH {
+                return Err(FormatError::InvalidDocument(format!(
+                    "element nesting exceeds maximum depth of {MAX_HTML_NESTING_DEPTH}"
+                )));
+            }
             stack.push((tag, attributes, Vec::new()));
         }
     }
@@ -3737,41 +3753,44 @@ fn decode_html_entities(text: &str) -> Result<String, FormatError> {
 }
 
 fn render_html(nodes: &[HtmlNode]) -> String {
-    let mut output = String::new();
-    for node in nodes {
-        render_html_node(node, &mut output);
+    enum Visit<'a> {
+        Node(&'a HtmlNode),
+        EndElement(&'a str),
     }
-    output
-}
 
-fn render_html_node(node: &HtmlNode, output: &mut String) {
-    match node {
-        HtmlNode::Text(text) => escape_html_text(text, output),
-        HtmlNode::Element {
-            tag,
-            attributes,
-            children,
-        } => {
-            output.push('<');
-            output.push_str(tag);
-            for (name, value) in attributes {
-                output.push(' ');
-                output.push_str(name);
-                output.push_str("=\"");
-                escape_html_attribute(value, output);
-                output.push('"');
-            }
-            output.push('>');
-            if !is_void_tag(tag) {
-                for child in children {
-                    render_html_node(child, output);
+    let mut output = String::new();
+    let mut pending = nodes.iter().rev().map(Visit::Node).collect::<Vec<_>>();
+    while let Some(visit) = pending.pop() {
+        match visit {
+            Visit::Node(HtmlNode::Text(text)) => escape_html_text(text, &mut output),
+            Visit::Node(HtmlNode::Element {
+                tag,
+                attributes,
+                children,
+            }) => {
+                output.push('<');
+                output.push_str(tag);
+                for (name, value) in attributes {
+                    output.push(' ');
+                    output.push_str(name);
+                    output.push_str("=\"");
+                    escape_html_attribute(value, &mut output);
+                    output.push('"');
                 }
+                output.push('>');
+                if !is_void_tag(tag) {
+                    pending.push(Visit::EndElement(tag));
+                    pending.extend(children.iter().rev().map(Visit::Node));
+                }
+            }
+            Visit::EndElement(tag) => {
                 output.push_str("</");
                 output.push_str(tag);
                 output.push('>');
             }
         }
     }
+    output
 }
 
 fn escape_html_text(text: &str, output: &mut String) {
@@ -4191,6 +4210,26 @@ mod tests {
                 "{html}"
             );
         }
+    }
+
+    #[test]
+    fn document_nesting_is_bounded_without_changing_accepted_canonical_html() {
+        let nested_html =
+            |depth: usize| format!("{}text{}", "<span>".repeat(depth), "</span>".repeat(depth));
+        let maximum_depth = nested_html(MAX_HTML_NESTING_DEPTH);
+        let document = codec()
+            .decode_document(maximum_depth.as_bytes())
+            .expect("maximum nesting depth remains valid");
+
+        assert_eq!(document.as_html(), maximum_depth);
+        assert_eq!(document.word_count(), 1);
+        assert!(matches!(
+            codec().decode_document(nested_html(MAX_HTML_NESTING_DEPTH + 1).as_bytes()),
+            Err(FormatError::InvalidDocument(reason))
+                if reason == format!(
+                    "element nesting exceeds maximum depth of {MAX_HTML_NESTING_DEPTH}"
+                )
+        ));
     }
 
     #[test]
