@@ -16,6 +16,7 @@ parchmint-project-repository = { path = "../parchmint-project-repository" }
 sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+libc = "=0.2.189"
 rustix = { version = "=1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
