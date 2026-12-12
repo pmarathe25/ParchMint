@@ -250,6 +250,7 @@ pub enum PatchDirection {
 ///
 /// `prepare_composite` is read-only. `apply_composite` must validate every
 /// source state and publish all affected documents atomically, or publish none.
+/// `accept_projections` has the same all-or-none publication requirement.
 pub trait DocumentStateOwner: Send + Sync {
     fn execute(&self, command: DocumentCommand) -> Result<DocumentCommandResult, ApplicationError>;
     fn undo(&self, document: DocumentId) -> Result<DocumentCommandResult, ApplicationError>;
@@ -273,6 +274,10 @@ pub trait DocumentStateOwner: Send + Sync {
         body: String,
         comments: Vec<CanonicalComment>,
     ) -> Result<bool, ApplicationError>;
+    fn accept_projections(
+        &self,
+        projections: &[CanonicalProjection],
+    ) -> Result<Vec<DocumentId>, ApplicationError>;
     fn insert_document(&self, document: DocumentSnapshot) -> Result<(), ApplicationError>;
     fn restore_documents(&self, documents: Vec<DocumentSnapshot>) -> Result<(), ApplicationError>;
     fn replace_documents(&self, documents: Vec<DocumentSnapshot>) -> Result<(), ApplicationError>;
@@ -921,6 +926,46 @@ impl DocumentStateOwner for NativeDocumentStateOwner {
         Ok(changed)
     }
 
+    fn accept_projections(
+        &self,
+        projections: &[CanonicalProjection],
+    ) -> Result<Vec<DocumentId>, ApplicationError> {
+        for projection in projections {
+            self.ensure_loaded(projection.document_id())?;
+        }
+        let mut state = lock(&self.state)?;
+        let mut draft = state.documents.clone();
+        let mut changed_documents = Vec::new();
+        for projection in projections {
+            let document = projection.document_id();
+            let record = draft
+                .get_mut(&document)
+                .ok_or(ApplicationError::MissingDocument { document })?;
+            if projection.revision() < record.revision
+                || (projection.revision() == record.revision
+                    && (projection.body() != record.body
+                        || projection.comments() != record.comments))
+            {
+                return Err(ApplicationError::StaleDocument {
+                    document,
+                    observed: projection.revision(),
+                    current: record.revision,
+                });
+            }
+            if projection.revision() > record.revision
+                || projection.body() != record.body
+                || projection.comments() != record.comments
+            {
+                changed_documents.push(document);
+            }
+            record.revision = projection.revision();
+            record.body = projection.body().to_owned();
+            record.comments = projection.comments().to_vec();
+        }
+        state.documents = draft;
+        Ok(changed_documents)
+    }
+
     fn insert_document(&self, document: DocumentSnapshot) -> Result<(), ApplicationError> {
         let mut state = lock(&self.state)?;
         if state.documents.contains_key(&document.document_id)
@@ -1274,6 +1319,19 @@ impl NativeProjectCommandDispatcher {
         )?;
         if changed {
             let mutation = state.mark_document_dirty(projection.document_id());
+            state.stage_checkpoint(mutation);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn accept_editor_projections(
+        &self,
+        projections: &[CanonicalProjection],
+    ) -> Result<(), ApplicationError> {
+        let mut state = lock(&self.state)?;
+        let changed_documents = self.documents.accept_projections(projections)?;
+        for document in changed_documents {
+            let mutation = state.mark_document_dirty(document);
             state.stage_checkpoint(mutation);
         }
         Ok(())
