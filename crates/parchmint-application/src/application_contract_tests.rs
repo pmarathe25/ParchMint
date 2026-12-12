@@ -17,8 +17,8 @@ use parchmint_project_format::CanonicalCodec;
 use parchmint_project_repository::AtomicWritePlan;
 use parchmint_recovery_api::{
     CompactionReport, ContentHash, DiscardReport, RecoveryBaseSnapshot, RecoveryBatch,
-    RecoveryError, RecoveryInventory, RecoveryJournal, RecoveryReceipt, RecoveryRecord,
-    RecoveryRecordSummary, RecoveryReplay, RecoveryRevisionVector, ResourceId,
+    EditorRevisionRange, RecoveryError, RecoveryInventory, RecoveryJournal, RecoveryReceipt,
+    RecoveryRecord, RecoveryRecordSummary, RecoveryReplay, RecoveryRevisionVector, ResourceId,
     VersionedRecoveryPayload,
 };
 use parchmint_save::{
@@ -2184,6 +2184,107 @@ fn recovery_acceptance_restores_body_and_comments_before_a_durable_save_retires_
             .records
             .is_empty()
     );
+}
+
+#[test]
+fn recovery_acceptance_rejects_an_operation_for_an_undeclared_document() {
+    let (journal, owner, coordinator, declared, _) = project_with_recoverable_comment();
+    let other = DocumentId::from_bytes([92; 16]);
+    owner
+        .insert_document(DocumentSnapshot {
+            document_id: other,
+            body: "<p>other current</p>".into(),
+            comments: Vec::new(),
+            revision: EditorRevision::from(0),
+            visibility: DocumentVisibility::Closed,
+        })
+        .unwrap();
+    let other_text = parchmint_domain::encode_stable_id(other.as_bytes());
+    {
+        let mut records = journal.records.lock().unwrap();
+        let RecoveryRecord::Complete(batch) = &mut records[0] else {
+            panic!("complete recovery batch");
+        };
+        let VersionedRecoveryPayload::V1(record) = &mut batch.payload;
+        record.operations[0]["document_id"] = json!(other_text.clone());
+        record.operations[0]["annotations"]["document_id"] = json!(other_text);
+    }
+
+    let recovery = coordinator.reconcile_recovery().expect("reconcile");
+    let acceptance = recovery.acceptance.expect("acceptance");
+    assert!(coordinator.accept_recovery(acceptance).is_err());
+    assert_eq!(
+        owner.snapshot(declared).unwrap().body,
+        "<p>current</p>",
+        "the declared document remains unchanged"
+    );
+    assert_eq!(
+        owner.snapshot(other).unwrap().body,
+        "<p>other current</p>",
+        "an operation cannot redirect recovery to another live document"
+    );
+}
+
+#[test]
+fn recovery_acceptance_rejects_content_outside_the_declared_result_hash() {
+    let (journal, owner, coordinator, document, _) = project_with_recoverable_comment();
+    {
+        let mut records = journal.records.lock().unwrap();
+        let RecoveryRecord::Complete(batch) = &mut records[0] else {
+            panic!("complete recovery batch");
+        };
+        let VersionedRecoveryPayload::V1(record) = &mut batch.payload;
+        record.operations[0]["body"] = json!("<p>tampered</p>");
+    }
+
+    let recovery = coordinator.reconcile_recovery().expect("reconcile");
+    let acceptance = recovery.acceptance.expect("acceptance");
+    assert!(coordinator.accept_recovery(acceptance).is_err());
+    assert_eq!(
+        owner.snapshot(document).unwrap().body,
+        "<p>current</p>",
+        "unhashed payload content is not published"
+    );
+}
+
+#[test]
+fn recovery_acceptance_validates_later_operations_before_atomic_publication() {
+    let (journal, owner, coordinator, document, _) = project_with_recoverable_comment();
+    {
+        let mut records = journal.records.lock().unwrap();
+        let RecoveryRecord::Complete(first) = &records[0] else {
+            panic!("complete recovery batch");
+        };
+        let mut second = first.clone();
+        second.project_revision = first.project_revision.next();
+        let next_document_revision = first.documents[&document].last.next();
+        second.documents.insert(
+            document,
+            EditorRevisionRange::new(next_document_revision, next_document_revision).unwrap(),
+        );
+        second.base_hashes = first.result_hashes.clone();
+        let VersionedRecoveryPayload::V1(record) = &mut second.payload;
+        record.record_id.push_str("-malformed");
+        record.operations[0]["revision"] = json!(next_document_revision.value());
+        record.operations[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("body");
+        records.push(RecoveryRecord::Complete(second));
+    }
+
+    let recovery = coordinator.reconcile_recovery().expect("reconcile");
+    assert_eq!(recovery.accepted_records, 2);
+    let acceptance = recovery.acceptance.expect("acceptance");
+    assert!(coordinator.accept_recovery(acceptance).is_err());
+    assert_eq!(
+        owner.snapshot(document).unwrap().body,
+        "<p>current</p>",
+        "an invalid later operation prevents every earlier publication"
+    );
+    coordinator
+        .discard_recovery(acceptance)
+        .expect("failed acceptance remains available for review or discard");
 }
 
 #[test]

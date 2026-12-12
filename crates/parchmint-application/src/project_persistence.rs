@@ -1,6 +1,6 @@
 pub(crate) use parchmint_domain::encode_stable_id as stable_id_text;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
     sync::{
@@ -2087,56 +2087,20 @@ impl ProjectPersistenceCoordinator {
         &self,
         acceptance: RecoveryAcceptance,
     ) -> Result<PersistenceRecoveryState, ProjectPersistenceError> {
-        let pending = self
+        let _workflow = self.lock_workflow()?;
+        let mut pending_recovery = self
             .pending_recovery
             .lock()
-            .map_err(|_| ProjectPersistenceError::StateUnavailable)?
-            .remove(&acceptance)
+            .map_err(|_| ProjectPersistenceError::StateUnavailable)?;
+        let pending = pending_recovery
+            .get(&acceptance)
+            .cloned()
             .ok_or(ProjectPersistenceError::UnknownRecoveryAcceptance)?;
-        for batch in &pending.replay.accepted {
-            let VersionedRecoveryPayload::V1(record) = &batch.payload;
-            for operation in &record.operations {
-                if operation.get("kind").and_then(serde_json::Value::as_str)
-                    != Some("replace-document")
-                {
-                    continue;
-                }
-                let document = operation
-                    .get("document_id")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(ProjectPersistenceError::UnknownRecoveryAcceptance)?;
-                let revision = operation
-                    .get("revision")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or(ProjectPersistenceError::UnknownRecoveryAcceptance)?;
-                let body = operation
-                    .get("body")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(ProjectPersistenceError::UnknownRecoveryAcceptance)?;
-                let document_id = DocumentId::from_bytes(parse_stable_id(document)?);
-                let comments = match operation.get("annotations") {
-                    Some(value) => ProjectFormatCodec::default()
-                        .decode_annotations(
-                            &serde_json::to_vec(value)
-                                .map_err(|_| ProjectPersistenceError::UnknownRecoveryAcceptance)?,
-                        )?
-                        .typed_threads()?
-                        .into_iter()
-                        .map(CanonicalComment::from)
-                        .collect(),
-                    None => self.documents.snapshot(document_id)?.comments,
-                };
-                self.commands
-                    .accept_editor_projection(&CanonicalProjection::new(
-                        document_id,
-                        EditorRevision::from(revision),
-                        body,
-                        comments,
-                        Vec::new(),
-                        0,
-                    ))?;
-            }
-        }
+        let projections = prepare_recovery_projections(&pending.replay)?;
+        self.commands.accept_editor_projections(&projections)?;
+        pending_recovery
+            .remove(&acceptance)
+            .expect("validated recovery acceptance remained pending during publication");
         Ok(PersistenceRecoveryState {
             accepted_records: pending.replay.accepted.len(),
             affected_documents: recovery_affected_documents(&pending.replay),
@@ -2267,6 +2231,152 @@ fn recovery_affected_documents(replay: &RecoveryReplay) -> BTreeMap<DocumentId, 
         }
     }
     affected
+}
+
+fn prepare_recovery_projections(
+    replay: &RecoveryReplay,
+) -> Result<Vec<CanonicalProjection>, ProjectPersistenceError> {
+    let mut projections = Vec::new();
+    for batch in &replay.accepted {
+        let VersionedRecoveryPayload::V1(record) = &batch.payload;
+        if batch.documents.is_empty() {
+            return Err(invalid_recovery_payload(
+                "a recovery batch must declare at least one document",
+            ));
+        }
+        if record.operations.len() != batch.documents.len() {
+            return Err(invalid_recovery_payload(
+                "payload operations must match declared documents one-to-one",
+            ));
+        }
+        if batch.result_hashes.len() != batch.documents.len() {
+            return Err(invalid_recovery_payload(
+                "result hashes must match declared documents one-to-one",
+            ));
+        }
+
+        let mut operation_documents = BTreeSet::new();
+        for operation in &record.operations {
+            let object = operation.as_object().ok_or_else(|| {
+                invalid_recovery_payload("each payload operation must be an object")
+            })?;
+            const FIELDS: [&str; 5] =
+                ["kind", "document_id", "revision", "body", "annotations"];
+            if object.len() != FIELDS.len()
+                || FIELDS.iter().any(|field| !object.contains_key(*field))
+            {
+                return Err(invalid_recovery_payload(
+                    "replace-document operations must contain exactly the supported fields",
+                ));
+            }
+            if object.get("kind").and_then(serde_json::Value::as_str)
+                != Some("replace-document")
+            {
+                return Err(invalid_recovery_payload(
+                    "payload contains an unsupported recovery operation",
+                ));
+            }
+            let document_text = object
+                .get("document_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid_recovery_payload("document ID must be a string"))?;
+            let document_bytes = parchmint_domain::decode_stable_id(document_text)
+                .ok_or_else(|| invalid_recovery_payload("document ID is invalid"))?;
+            let document = DocumentId::from_bytes(document_bytes);
+            if document_text != stable_id_text(document.as_bytes()) {
+                return Err(invalid_recovery_payload(
+                    "document ID must use its canonical encoding",
+                ));
+            }
+            if !operation_documents.insert(document) {
+                return Err(invalid_recovery_payload(
+                    "payload contains a duplicate document operation",
+                ));
+            }
+            let range = batch.documents.get(&document).ok_or_else(|| {
+                invalid_recovery_payload("payload operation targets an undeclared document")
+            })?;
+            let revision = object
+                .get("revision")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| invalid_recovery_payload("document revision must be an integer"))?;
+            if revision != range.last.value() {
+                return Err(invalid_recovery_payload(
+                    "payload revision must equal the declared terminal revision",
+                ));
+            }
+            let body = object
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid_recovery_payload("document body must be a string"))?;
+            let annotation_value = object
+                .get("annotations")
+                .ok_or_else(|| invalid_recovery_payload("document annotations are required"))?;
+            let annotation_json = serde_json::to_vec(annotation_value)
+                .map_err(|error| invalid_recovery_payload(error.to_string()))?;
+            let annotations = ProjectFormatCodec::default()
+                .decode_annotations(&annotation_json)
+                .map_err(|error| invalid_recovery_payload(error.to_string()))?;
+            if annotations.document_id() != document_text {
+                return Err(invalid_recovery_payload(
+                    "annotation sidecar targets a different document",
+                ));
+            }
+            let comments = annotations
+                .typed_threads()
+                .map_err(|error| invalid_recovery_payload(error.to_string()))?
+                .into_iter()
+                .map(CanonicalComment::from)
+                .collect();
+            let annotation_bytes = ProjectFormatCodec::default()
+                .encode(&CanonicalResource::Annotations(annotations))
+                .map_err(|error| invalid_recovery_payload(error.to_string()))?
+                .bytes;
+            let exact_resource = parchmint_project_format::ResourceId::DocumentById {
+                document_id: document_text.to_owned(),
+            };
+            let expected_hash = batch.result_hashes.get(&exact_resource).or_else(|| {
+                (batch.documents.len() == 1)
+                    .then(|| {
+                        batch
+                            .result_hashes
+                            .get(&parchmint_project_format::ResourceId::Document)
+                    })
+                    .flatten()
+            });
+            let expected_hash = expected_hash.ok_or_else(|| {
+                invalid_recovery_payload("result hash targets a different resource")
+            })?;
+            let actual_hash =
+                recovery_document_content_hash(body.as_bytes(), Some(&annotation_bytes));
+            if &actual_hash != expected_hash {
+                return Err(invalid_recovery_payload(
+                    "payload content does not match its declared result hash",
+                ));
+            }
+            projections.push(CanonicalProjection::new(
+                document,
+                EditorRevision::from(revision),
+                body,
+                comments,
+                Vec::new(),
+                0,
+            ));
+        }
+        if operation_documents != batch.documents.keys().copied().collect() {
+            return Err(invalid_recovery_payload(
+                "payload operations must cover every declared document",
+            ));
+        }
+    }
+    Ok(projections)
+}
+
+fn invalid_recovery_payload(reason: impl Into<String>) -> ProjectPersistenceError {
+    ProjectPersistenceError::Application(format!(
+        "recovery payload failed validation: {}",
+        reason.into()
+    ))
 }
 
 pub(crate) struct PreparedDuplicate {
