@@ -400,7 +400,7 @@ fn acquire_lock(
         .metadata()
         .map_err(|error| FsError::io("inspect open lock", &lock_path, error))?;
     if !same_file_node(
-        file_identity_from_metadata(&opened),
+        opened_identity(&file, &lock_path)?,
         file_identity(&lock_path)?,
     ) || !opened.is_file()
         || is_link(&opened)
@@ -483,12 +483,8 @@ fn verify_lock_owner(root: &ProjectRootCapability) -> Result<(), FsError> {
 }
 
 fn verify_root(root: &ProjectRootCapability) -> Result<(), FsError> {
-    let metadata = fs::symlink_metadata(&root.path)
-        .map_err(|error| FsError::io("inspect project root", &root.path, error))?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || !same_file_node(file_identity_from_metadata(&metadata), root.identity)
-    {
+    let current = file_identity(&root.path)?;
+    if current.kind != 1 || !same_file_node(current, root.identity) {
         return Err(FsError::UnsafePath {
             path: root.path.display().to_string(),
         });
@@ -613,6 +609,41 @@ impl FileIdentity {
     };
 }
 
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Result<FileIdentity, FsError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    match OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => opened_identity(&file, path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(FileIdentity::MISSING),
+        Err(error) => Err(FsError::io("inspect file identity", path, error)),
+    }
+}
+
+fn opened_identity(file: &File, path: &Path) -> Result<FileIdentity, FsError> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| FsError::io("inspect open file", path, error))?;
+    let identity = file_identity_from_metadata(&metadata);
+    #[cfg(windows)]
+    let identity = {
+        let info = winapi_util::file::information(file)
+            .map_err(|error| FsError::io("inspect file index", path, error))?;
+        FileIdentity {
+            platform_a: info.volume_serial_number(),
+            platform_b: info.file_index(),
+            ..identity
+        }
+    };
+    Ok(identity)
+}
+
+#[cfg(not(windows))]
 fn file_identity(path: &Path) -> Result<FileIdentity, FsError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(file_identity_from_metadata(&metadata)),
@@ -666,16 +697,7 @@ fn platform_file_identity(metadata: &fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-#[cfg(windows)]
-fn platform_file_identity(metadata: &fs::Metadata) -> (u64, u64) {
-    use std::os::windows::fs::MetadataExt;
-    (
-        metadata.volume_serial_number().map_or(0, u64::from),
-        metadata.file_index().unwrap_or(0),
-    )
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn platform_file_identity(_metadata: &fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
@@ -908,10 +930,7 @@ fn recheck_target(target: &CheckedTarget) -> Result<(), FsError> {
     Ok(())
 }
 
-fn open_checked_resource(
-    target: &CheckedTarget,
-    operation: &'static str,
-) -> Result<File, FsError> {
+fn open_checked_resource(target: &CheckedTarget, operation: &'static str) -> Result<File, FsError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -928,10 +947,7 @@ fn open_checked_resource(
     let file = options
         .open(&target.path)
         .map_err(|error| FsError::io(operation, &target.path, error))?;
-    let opened = file
-        .metadata()
-        .map_err(|error| FsError::io(operation, &target.path, error))?;
-    let opened_identity = file_identity_from_metadata(&opened);
+    let opened_identity = opened_identity(&file, &target.path)?;
     let has_stable_identity = opened_identity.platform_a != 0 || opened_identity.platform_b != 0;
     if !has_stable_identity
         || opened_identity.kind != 2
@@ -1349,8 +1365,7 @@ fn persist_transaction(
             let backup_relative = if file.target.identity == FileIdentity::MISSING {
                 None
             } else {
-                let source =
-                    open_checked_resource(&file.target, "read transaction backup")?;
+                let source = open_checked_resource(&file.target, "read transaction backup")?;
                 let backup_path = directory.join(format!("backup-{ordinal}"));
                 copy_to_new_synced(&backup_path, source)?;
                 Some(relative_from_root(root, &backup_path)?)
@@ -1826,8 +1841,8 @@ fn restore_old_generation<F: AtomicFileOps>(
             if backup.identity == FileIdentity::MISSING {
                 return Err(WriteError::Stale);
             }
-            let mut source = open_checked_resource(&backup, "read recovery backup")
-                .map_err(map_write_error)?;
+            let mut source =
+                open_checked_resource(&backup, "read recovery backup").map_err(map_write_error)?;
             let mut bytes = Vec::new();
             source.read_to_end(&mut bytes).map_err(|error| {
                 map_write_error(FsError::io("read recovery backup", &backup.path, error))
@@ -2345,7 +2360,9 @@ mod resource_read_tests {
         let relative = CanonicalRelativePath::parse("manuscript/chapter.html")
             .expect("parse canonical resource path");
         assert_eq!(
-            files.read(&root, &relative).expect("read canonical resource"),
+            files
+                .read(&root, &relative)
+                .expect("read canonical resource"),
             b"project chapter"
         );
         let checked = checked_target(&root, &relative, false).expect("validate canonical resource");
