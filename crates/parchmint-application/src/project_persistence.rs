@@ -2260,8 +2260,7 @@ fn prepare_recovery_projections(
             let object = operation.as_object().ok_or_else(|| {
                 invalid_recovery_payload("each payload operation must be an object")
             })?;
-            const FIELDS: [&str; 5] =
-                ["kind", "document_id", "revision", "body", "annotations"];
+            const FIELDS: [&str; 5] = ["kind", "document_id", "revision", "body", "annotations"];
             if object.len() != FIELDS.len()
                 || FIELDS.iter().any(|field| !object.contains_key(*field))
             {
@@ -2269,9 +2268,7 @@ fn prepare_recovery_projections(
                     "replace-document operations must contain exactly the supported fields",
                 ));
             }
-            if object.get("kind").and_then(serde_json::Value::as_str)
-                != Some("replace-document")
-            {
+            if object.get("kind").and_then(serde_json::Value::as_str) != Some("replace-document") {
                 return Err(invalid_recovery_payload(
                     "payload contains an unsupported recovery operation",
                 ));

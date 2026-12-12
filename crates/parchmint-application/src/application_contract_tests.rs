@@ -16,8 +16,8 @@ use parchmint_editor_api::{
 use parchmint_project_format::CanonicalCodec;
 use parchmint_project_repository::AtomicWritePlan;
 use parchmint_recovery_api::{
-    CompactionReport, ContentHash, DiscardReport, RecoveryBaseSnapshot, RecoveryBatch,
-    EditorRevisionRange, RecoveryError, RecoveryInventory, RecoveryJournal, RecoveryReceipt,
+    CompactionReport, ContentHash, DiscardReport, EditorRevisionRange, RecoveryBaseSnapshot,
+    RecoveryBatch, RecoveryError, RecoveryInventory, RecoveryJournal, RecoveryReceipt,
     RecoveryRecord, RecoveryRecordSummary, RecoveryReplay, RecoveryRevisionVector, ResourceId,
     VersionedRecoveryPayload,
 };
@@ -2266,10 +2266,7 @@ fn recovery_acceptance_validates_later_operations_before_atomic_publication() {
         let VersionedRecoveryPayload::V1(record) = &mut second.payload;
         record.record_id.push_str("-malformed");
         record.operations[0]["revision"] = json!(next_document_revision.value());
-        record.operations[0]
-            .as_object_mut()
-            .unwrap()
-            .remove("body");
+        record.operations[0].as_object_mut().unwrap().remove("body");
         records.push(RecoveryRecord::Complete(second));
     }
 
