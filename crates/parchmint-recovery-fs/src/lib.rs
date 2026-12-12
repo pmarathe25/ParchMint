@@ -170,8 +170,7 @@ impl FsRecoveryJournal {
         let path = self.checked_file(JOURNAL_FILE)?;
         let before = file_identity(&path).map_err(|error| recovery_io("read journal", error))?;
         let file = File::open(&path).map_err(|error| recovery_io("read journal", error))?;
-        if file_identity_from_file(&file)
-            .map_err(|error| recovery_io("read journal", error))?
+        if file_identity_from_file(&file).map_err(|error| recovery_io("read journal", error))?
             != before
         {
             return Err(unsafe_recovery_path(&path));

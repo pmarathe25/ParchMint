@@ -9,9 +9,8 @@ use parchmint_history_api::{CheckpointCategory, CheckpointInput, CheckpointInten
 use parchmint_project_format::{CanonicalRelativePath, ContentHash, ResourceId};
 use parchmint_project_repository::{AtomicWritePlan, CommitReceipt, StagedResource};
 use parchmint_recovery_api::{
-    DurableRevisionVector, EditorRevisionRange, RecoveryBaseSnapshot, RecoveryBatch,
-    RecoveryError, RecoveryJournal as _, RecoveryRecord, RecoveryRevisionVector,
-    VersionedRecoveryPayload,
+    DurableRevisionVector, EditorRevisionRange, RecoveryBaseSnapshot, RecoveryBatch, RecoveryError,
+    RecoveryJournal as _, RecoveryRecord, RecoveryRevisionVector, VersionedRecoveryPayload,
 };
 use parchmint_save::{
     CheckpointIntent, CheckpointIntentState, CheckpointIntentStore as _, CheckpointReceipt,
@@ -228,7 +227,9 @@ fn oversized_journals_are_rejected_without_replacing_them() {
         }) if reason.contains("maximum total size")
     ));
     assert_eq!(
-        fs::metadata(path).expect("oversized journal should remain").len(),
+        fs::metadata(path)
+            .expect("oversized journal should remain")
+            .len(),
         oversized_len
     );
 }
