@@ -92,6 +92,7 @@ pub fn sanitize_paste(source: PasteSource<'_>) -> SanitizedPaste {
 fn sanitize_html(html: &str) -> SanitizedPaste {
     let lower = html.to_ascii_lowercase();
     let mut text = String::new();
+    let mut text_scalars = 0usize;
     let mut marks = Vec::new();
     let mut blocks = Vec::new();
     let mut open_block: Option<(PasteBlockKind, usize, usize)> = None;
@@ -108,12 +109,16 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
             let next = html[cursor..]
                 .find('<')
                 .map_or(html.len(), |offset| cursor + offset);
-            text.push_str(&decode_entities(&html[cursor..next]));
+            let decoded = decode_entities(&html[cursor..next]);
+            text_scalars += decoded.chars().count();
+            text.push_str(&decoded);
             cursor = next;
             continue;
         }
         let Some(relative_end) = html[cursor..].find('>') else {
-            text.push_str(&decode_entities(&html[cursor..]));
+            let decoded = decode_entities(&html[cursor..]);
+            text_scalars += decoded.chars().count();
+            text.push_str(&decoded);
             break;
         };
         let end = cursor + relative_end;
@@ -163,21 +168,21 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
             unsafe_content_removed = true;
         }
         match (closing, name) {
-            (false, "img") => omitted_images += 1,
-            (_, "br") => push_line_break(&mut text),
+            (false, "img") => omitted_images = omitted_images.saturating_add(1),
+            (_, "br") => push_line_break(&mut text, &mut text_scalars),
             (false, "blockquote") => {
-                finish_paste_block(&mut open_block, text.chars().count(), &mut blocks);
-                push_paragraph_break(&mut text);
-                quote_depth += 1;
-                open_block = Some((PasteBlockKind::BlockQuote, text.chars().count(), 0));
+                finish_paste_block(&mut open_block, text_scalars, &mut blocks);
+                push_paragraph_break(&mut text, &mut text_scalars);
+                quote_depth = quote_depth.saturating_add(1);
+                open_block = Some((PasteBlockKind::BlockQuote, text_scalars, 0));
             }
             (true, "blockquote") => {
-                finish_paste_block(&mut open_block, text.chars().count(), &mut blocks);
+                finish_paste_block(&mut open_block, text_scalars, &mut blocks);
                 quote_depth = quote_depth.saturating_sub(1);
-                push_paragraph_break(&mut text);
+                push_paragraph_break(&mut text, &mut text_scalars);
             }
             (false, "ul" | "ol") => {
-                finish_paste_block(&mut open_block, text.chars().count(), &mut blocks);
+                finish_paste_block(&mut open_block, text_scalars, &mut blocks);
                 lists.push(name.into());
             }
             (true, "ul" | "ol") => {
@@ -186,8 +191,8 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
                 }
             }
             (false, "li") => {
-                finish_paste_block(&mut open_block, text.chars().count(), &mut blocks);
-                push_paragraph_break(&mut text);
+                finish_paste_block(&mut open_block, text_scalars, &mut blocks);
+                push_paragraph_break(&mut text, &mut text_scalars);
                 let previous_depth = blocks.last().and_then(|block: &PasteBlock| {
                     matches!(
                         block.kind,
@@ -207,52 +212,52 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
                 } else {
                     PasteBlockKind::UnorderedListItem
                 };
-                open_block = Some((kind, text.chars().count(), list_depth));
+                open_block = Some((kind, text_scalars, list_depth));
             }
             (true, "li") => {
-                finish_paste_block(&mut open_block, text.chars().count(), &mut blocks);
-                push_paragraph_break(&mut text);
+                finish_paste_block(&mut open_block, text_scalars, &mut blocks);
+                push_paragraph_break(&mut text, &mut text_scalars);
             }
             (false, "p" | "div" | "h1" | "h2" | "h3") => {
                 let keep_empty_quote = quote_depth > 0
                     && open_block
                         .as_ref()
-                        .is_some_and(|(_, start, _)| *start == text.chars().count());
+                        .is_some_and(|(_, start, _)| *start == text_scalars);
                 if !keep_empty_quote {
-                    finish_paste_block(&mut open_block, text.chars().count(), &mut blocks);
-                    push_paragraph_break(&mut text);
+                    finish_paste_block(&mut open_block, text_scalars, &mut blocks);
+                    push_paragraph_break(&mut text, &mut text_scalars);
                     open_block = Some((
                         if quote_depth > 0 {
                             PasteBlockKind::BlockQuote
                         } else {
                             PasteBlockKind::Paragraph
                         },
-                        text.chars().count(),
+                        text_scalars,
                         0,
                     ));
                 }
             }
             (true, "p" | "div" | "h1" | "h2" | "h3") => {
-                finish_paste_block(&mut open_block, text.chars().count(), &mut blocks);
-                push_paragraph_break(&mut text);
+                finish_paste_block(&mut open_block, text_scalars, &mut blocks);
+                push_paragraph_break(&mut text, &mut text_scalars);
             }
             (false, "strong" | "b") => {
                 if tag_has_attributes(raw_tag, name) {
                     unsafe_content_removed = true;
                 }
-                open_marks.push((name.into(), text.chars().count(), PasteMarkKind::Bold));
+                open_marks.push((name.into(), text_scalars, PasteMarkKind::Bold));
             }
             (false, "em" | "i") => {
                 if tag_has_attributes(raw_tag, name) {
                     unsafe_content_removed = true;
                 }
-                open_marks.push((name.into(), text.chars().count(), PasteMarkKind::Italic));
+                open_marks.push((name.into(), text_scalars, PasteMarkKind::Italic));
             }
             (false, "u") => {
                 if tag_has_attributes(raw_tag, name) {
                     unsafe_content_removed = true;
                 }
-                open_marks.push((name.into(), text.chars().count(), PasteMarkKind::Underline));
+                open_marks.push((name.into(), text_scalars, PasteMarkKind::Underline));
             }
             (false, "s" | "strike" | "del") => {
                 if tag_has_attributes(raw_tag, name) {
@@ -260,7 +265,7 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
                 }
                 open_marks.push((
                     name.into(),
-                    text.chars().count(),
+                    text_scalars,
                     PasteMarkKind::Strikethrough,
                 ));
             }
@@ -278,15 +283,21 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
                 };
                 if let Some(kind) = kind {
                     font_spans.push(true);
-                    open_marks.push((name.into(), text.chars().count(), kind));
+                    open_marks.push((name.into(), text_scalars, kind));
                 } else {
                     font_spans.push(false);
                     unsafe_content_removed = true;
                 }
             }
             (true, "span") => {
-                if font_spans.pop() == Some(true) {
-                    close_mark(name, text.chars().count(), &mut open_marks, &mut marks);
+                match font_spans.pop() {
+                    Some(true) => {
+                        if !close_mark(name, text_scalars, &mut open_marks, &mut marks) {
+                            unsafe_content_removed = true;
+                        }
+                    }
+                    Some(false) => {}
+                    None => unsafe_content_removed = true,
                 }
             }
             (false, "a") => {
@@ -294,20 +305,25 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
                     if raw_tag.matches('=').count() != 1 {
                         unsafe_content_removed = true;
                     }
-                    open_marks.push((name.into(), text.chars().count(), PasteMarkKind::Link(link)));
+                    open_marks.push((name.into(), text_scalars, PasteMarkKind::Link(link)));
                 } else {
                     unsafe_content_removed = true;
                 }
             }
             (true, "strong" | "b" | "em" | "i" | "u" | "s" | "strike" | "del" | "a") => {
-                close_mark(name, text.chars().count(), &mut open_marks, &mut marks);
+                if !close_mark(name, text_scalars, &mut open_marks, &mut marks) {
+                    unsafe_content_removed = true;
+                }
             }
             _ => unsafe_content_removed = true,
         }
         cursor = end + 1;
     }
 
-    finish_paste_block(&mut open_block, text.chars().count(), &mut blocks);
+    finish_paste_block(&mut open_block, text_scalars, &mut blocks);
+    if !open_marks.is_empty() || !font_spans.is_empty() {
+        unsafe_content_removed = true;
+    }
 
     let trimmed = text.trim_matches('\n').to_owned();
     let removed_prefix = text
@@ -386,11 +402,15 @@ fn close_mark(
     end: usize,
     open: &mut Vec<(String, usize, PasteMarkKind)>,
     output: &mut Vec<PasteMark>,
-) {
-    let Some(index) = open.iter().rposition(|(tag, _, _)| tags_match(tag, name)) else {
-        return;
-    };
-    let (_, start, kind) = open.remove(index);
+) -> bool {
+    // Crossed markup is unsafe: only the top mark can close, keeping this operation constant-time.
+    if !open
+        .last()
+        .is_some_and(|(tag, _, _)| tags_match(tag, name))
+    {
+        return false;
+    }
+    let (_, start, kind) = open.pop().expect("matching open mark");
     let ranges = if matches!(
         kind,
         PasteMarkKind::FontFamily(_) | PasteMarkKind::FontSize(_)
@@ -426,6 +446,7 @@ fn close_mark(
             kind: kind.clone(),
         });
     }
+    true
 }
 
 fn tags_match(open: &str, close: &str) -> bool {
@@ -485,26 +506,30 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn push_line_break(text: &mut String) {
+fn push_line_break(text: &mut String, scalars: &mut usize) {
     if !text.ends_with('\n') {
         text.push('\n');
+        *scalars = scalars.saturating_add(1);
     }
 }
 
-fn push_paragraph_break(text: &mut String) {
+fn push_paragraph_break(text: &mut String, scalars: &mut usize) {
     if text.is_empty() {
         return;
     }
     while text.ends_with("\n\n\n") {
         text.pop();
+        *scalars = scalars.saturating_sub(1);
     }
     if text.ends_with("\n\n") {
         return;
     }
     if text.ends_with('\n') {
         text.push('\n');
+        *scalars = scalars.saturating_add(1);
     } else {
         text.push_str("\n\n");
+        *scalars = scalars.saturating_add(2);
     }
 }
 
@@ -533,6 +558,34 @@ mod tests {
                 kind: PasteMarkKind::FontSize(size)
             }));
         }
+    }
+
+    #[test]
+    fn rich_paste_normalizes_crossed_marks_and_keeps_nested_aliases() {
+        let crossed = sanitize_paste(PasteSource::RichHtml(
+            "<strong><em>x</strong>y</em>",
+        ));
+        assert_eq!(crossed.text(), "xy");
+        assert!(crossed.unsafe_content_removed());
+        assert_eq!(
+            crossed.marks(),
+            &[PasteMark {
+                range: selection(0, 2),
+                kind: PasteMarkKind::Italic,
+            }]
+        );
+
+        let nested = sanitize_paste(PasteSource::RichHtml("<b><i>x</em></strong>"));
+        assert_eq!(nested.text(), "x");
+        assert!(!nested.unsafe_content_removed());
+        assert!(nested.marks().contains(&PasteMark {
+            range: selection(0, 1),
+            kind: PasteMarkKind::Bold,
+        }));
+        assert!(nested.marks().contains(&PasteMark {
+            range: selection(0, 1),
+            kind: PasteMarkKind::Italic,
+        }));
     }
 
     #[test]
