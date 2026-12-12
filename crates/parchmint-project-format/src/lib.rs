@@ -4214,13 +4214,8 @@ mod tests {
 
     #[test]
     fn document_nesting_is_bounded_without_changing_accepted_canonical_html() {
-        let nested_html = |depth: usize| {
-            format!(
-                "{}text{}",
-                "<span>".repeat(depth),
-                "</span>".repeat(depth)
-            )
-        };
+        let nested_html =
+            |depth: usize| format!("{}text{}", "<span>".repeat(depth), "</span>".repeat(depth));
         let maximum_depth = nested_html(MAX_HTML_NESTING_DEPTH);
         let document = codec()
             .decode_document(maximum_depth.as_bytes())
