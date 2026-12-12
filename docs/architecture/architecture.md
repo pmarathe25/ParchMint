@@ -43,7 +43,7 @@ presentation state and calls those adapters through their interfaces.
 | Current saved project | `project.toml` and its listed resources; project-format defines encoding and project-fs writes files |
 | Older saved states | App-managed Git repository at the project root; History adds checkpoints |
 | Unsaved recovery records | `.parchmint/recovery/`; recovery-fs persists journal records |
-| Rebuildable search index | Application-cache directory, keyed by project ID; search-sqlite maintains it |
+| Rebuildable search index | Application-cache directory, keyed by project ID and validated project location |
 | Tabs, panes, scroll, and layout | Application-data directory, keyed by project ID; workspace-state persists it |
 | Appearance, global dictionary, recent projects | Application preference file; preferences serializes changes |
 | Assistant credentials | OS credential store or explicit session-only memory; preferences contain only opaque references |

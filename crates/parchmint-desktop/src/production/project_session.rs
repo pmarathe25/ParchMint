@@ -888,6 +888,7 @@ impl ProjectFilesystemService for ProductionProjectFilesystem {
             inner: SqliteSearchIndex::new(search_cache_directory(
                 &self.shared.search_cache_root,
                 project_id,
+                &root_path,
             )),
             controls: self.shared.controls.clone(),
             live: Mutex::new(None),
@@ -1810,8 +1811,14 @@ fn stable_id(namespace: &[u8], value: &[u8]) -> [u8; 16] {
     id
 }
 
-fn search_cache_directory(application_cache_root: &Path, project: ProjectId) -> PathBuf {
-    application_cache_root.join(stable_id_text(project.as_bytes()))
+fn search_cache_directory(
+    application_cache_root: &Path,
+    project: ProjectId,
+    root: &Path,
+) -> PathBuf {
+    // Working copies share a project ID but may have different text and open SQLite handles.
+    let key = stable_id(project.as_bytes(), root.as_os_str().as_encoded_bytes());
+    application_cache_root.join(stable_id_text(&key))
 }
 
 pub(super) fn history_root_id(project: ProjectId) -> u64 {
@@ -1843,11 +1850,23 @@ mod search_cache_path_tests {
         let project_root = Path::new("untrusted-project");
         let project = ProjectId::from_bytes([0xab; 16]);
 
-        let cache = search_cache_directory(application_cache, project);
-
+        let cache = search_cache_directory(application_cache, project, project_root);
+        assert_eq!(cache.parent(), Some(application_cache));
         assert_eq!(
             cache,
-            application_cache.join("abababababababababababababababab")
+            search_cache_directory(application_cache, project, project_root)
+        );
+        assert_ne!(
+            cache,
+            search_cache_directory(application_cache, project, Path::new("copy"))
+        );
+        assert_ne!(
+            cache,
+            search_cache_directory(
+                application_cache,
+                ProjectId::from_bytes([1; 16]),
+                project_root
+            )
         );
         assert!(!cache.starts_with(project_root));
     }
