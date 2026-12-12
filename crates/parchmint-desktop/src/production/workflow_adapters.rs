@@ -942,6 +942,7 @@ fn save_original_copy(
 
 pub(super) struct NativeExportSink {
     directory: ExportDirectory,
+    #[cfg(test)]
     pub(super) temporary: PathBuf,
     temporary_name: String,
     file: Option<fs::File>,
@@ -987,6 +988,7 @@ impl NativeExportSink {
             ".{name}.parchmint-export-{}-{sequence}.tmp",
             std::process::id()
         );
+        #[cfg(test)]
         let temporary = parent.join(&temporary_name);
         let file = directory
             .create_new(&temporary_name)
@@ -994,6 +996,7 @@ impl NativeExportSink {
         Ok((
             Self {
                 directory,
+                #[cfg(test)]
                 temporary,
                 temporary_name,
                 file: Some(file),
@@ -1112,11 +1115,7 @@ impl ExportDirectory {
         rustix::fs::openat(
             &self.handle,
             name,
-            OFlags::WRONLY
-                | OFlags::CREATE
-                | OFlags::EXCL
-                | OFlags::NOFOLLOW
-                | OFlags::CLOEXEC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
         )
         .map(fs::File::from)
@@ -1240,7 +1239,10 @@ impl WindowsDirectoryGuard {
 
     fn verify(&self) -> std::io::Result<()> {
         windows_direct_directory(&self.path)?;
-        let retained = self.handle.try_clone().and_then(same_file::Handle::from_file)?;
+        let retained = self
+            .handle
+            .try_clone()
+            .and_then(same_file::Handle::from_file)?;
         let current = same_file::Handle::from_path(&self.path)?;
         if retained != current {
             return Err(changed_export_directory());
@@ -1492,6 +1494,7 @@ mod native_export_security_tests {
         assert!(fs::rename(&selected, &moved).is_err());
         sink.finish().unwrap();
 
+        drop(sink);
         assert_eq!(fs::read(&target).unwrap(), b"authored manuscript");
         fs::remove_file(&target).unwrap();
         fs::remove_dir(&selected).unwrap();
