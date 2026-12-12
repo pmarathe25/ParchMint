@@ -10,7 +10,8 @@ use parchmint_project_format::{CanonicalRelativePath, ContentHash, ResourceId};
 use parchmint_project_repository::{AtomicWritePlan, CommitReceipt, StagedResource};
 use parchmint_recovery_api::{
     DurableRevisionVector, EditorRevisionRange, RecoveryBaseSnapshot, RecoveryBatch,
-    RecoveryJournal as _, RecoveryRecord, RecoveryRevisionVector, VersionedRecoveryPayload,
+    RecoveryError, RecoveryJournal as _, RecoveryRecord, RecoveryRevisionVector,
+    VersionedRecoveryPayload,
 };
 use parchmint_save::{
     CheckpointIntent, CheckpointIntentState, CheckpointIntentStore as _, CheckpointReceipt,
@@ -203,6 +204,33 @@ fn invalid_suffixes_quarantine_only_the_valid_prefix() {
         replay.isolated.first(),
         Some(RecoveryRecord::Mismatched { .. })
     ));
+}
+
+#[test]
+fn oversized_journals_are_rejected_without_replacing_them() {
+    let dir = TestDir::new("oversized-journal");
+    let journal = open(&dir);
+    let path = journal_path(&dir);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("journal fixture should open");
+    let oversized_len = parchmint_recovery_fs::MAX_JOURNAL_BYTES as u64 + 1;
+    file.set_len(oversized_len)
+        .expect("sparse oversized journal fixture");
+    drop(file);
+
+    assert!(matches!(
+        journal.inspect(),
+        Err(RecoveryError::Storage {
+            operation: "read journal",
+            ref reason,
+        }) if reason.contains("maximum total size")
+    ));
+    assert_eq!(
+        fs::metadata(path).expect("oversized journal should remain").len(),
+        oversized_len
+    );
 }
 
 #[test]
