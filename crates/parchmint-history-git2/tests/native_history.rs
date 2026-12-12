@@ -750,6 +750,60 @@ fn stale_git_lock_recovery_requires_the_current_project_lock_owner() {
 }
 
 #[test]
+fn stale_main_reference_lock_is_recovered_inside_history() {
+    let project = LockedProject::new("stale-main-lock");
+    let version = ProjectVersion::named("Before interruption");
+    project.write(&version);
+    let store = project.initialize();
+    checkpoint(&store, 1, &version, CheckpointCategory::ExplicitSave)
+        .expect("first checkpoint should commit");
+
+    let git_lock = project.path.join(".git/refs/heads/main.lock");
+    fs::write(&git_lock, b"interrupted owner").expect("stale main lock should be simulated");
+    let state = store
+        .initialize(project.project.clone())
+        .expect("the project owner should recover a nested stale lock");
+
+    assert_eq!(state.checkpoint_count, 1);
+    assert!(!git_lock.exists(), "nested stale lock should be removed");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn stale_lock_recovery_rejects_symlinked_parent_directories() {
+    for symlinked_parent in ["refs", "refs/heads"] {
+        let project = LockedProject::new(&format!(
+            "stale-lock-symlink-{}",
+            symlinked_parent.replace('/', "-")
+        ));
+        let store = project.initialize();
+        let external = tempfile::tempdir().expect("external directory should be created");
+        let victim_parent = if symlinked_parent == "refs" {
+            let heads = external.path().join("heads");
+            fs::create_dir(&heads).expect("external heads directory should be created");
+            heads
+        } else {
+            external.path().to_path_buf()
+        };
+        let victim = victim_parent.join("main.lock");
+        fs::write(&victim, b"external victim").expect("external victim should be created");
+
+        let link = project.path.join(".git").join(symlinked_parent);
+        fs::remove_dir_all(&link).expect("Git lock parent should be replaceable in the fixture");
+        create_directory_symlink(external.path(), &link);
+
+        assert!(matches!(
+            store.initialize(project.project.clone()),
+            Err(HistoryError::CorruptHistory { .. })
+        ));
+        assert_eq!(
+            fs::read(&victim).expect("external victim should remain readable"),
+            b"external victim"
+        );
+    }
+}
+
+#[test]
 fn embedded_history_identity_must_match_the_project_root() {
     let project = LockedProject::new("history-identity");
     let version = ProjectVersion::named("Bound draft");
@@ -988,6 +1042,40 @@ fn make_writable(path: &Path) {
         .permissions();
     permissions.set_mode(permissions.mode() | 0o200);
     fs::set_permissions(path, permissions).expect("Git object should be made writable");
+}
+
+#[cfg(unix)]
+fn create_directory_symlink(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("directory symlink should be created");
+}
+
+#[cfg(windows)]
+fn create_directory_symlink(target: &Path, link: &Path) {
+    match std::os::windows::fs::symlink_dir(target, link) {
+        Ok(()) => {}
+        Err(error)
+            if error.raw_os_error() == Some(1314)
+                || error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            let result = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:PM_TEST_LINK -Target $env:PM_TEST_TARGET -ErrorAction Stop | Out-Null",
+                ])
+                .env("PM_TEST_LINK", link)
+                .env("PM_TEST_TARGET", target)
+                .output()
+                .expect("junction helper should start");
+            assert!(
+                result.status.success(),
+                "junction should be created: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        Err(error) => panic!("directory symlink should be created: {error}"),
+    }
 }
 
 #[cfg(windows)]

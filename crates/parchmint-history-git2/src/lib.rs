@@ -38,6 +38,13 @@ const FORMAT_MARKER: &str = "parchmint.historyFormat";
 const HISTORY_ID: &str = "parchmint.historyId";
 const MESSAGE_HEADER: &str = "ParchMint-History/1";
 const CURSOR_HEADER: &str = "pmh1";
+const STALE_GIT_LOCKS: &[&[&str]] = &[
+    &["index.lock"],
+    &["HEAD.lock"],
+    &["config.lock"],
+    &["packed-refs.lock"],
+    &["refs", "heads", "main.lock"],
+];
 
 type RepositoryGate = Arc<Mutex<()>>;
 type GateRegistry = BTreeMap<PathBuf, Weak<Mutex<()>>>;
@@ -936,15 +943,113 @@ fn open_repository(root: &Path) -> Result<Repository, HistoryError> {
     Ok(repository)
 }
 
+#[cfg(unix)]
 fn recover_stale_locks(git_dir: &Path) -> Result<(), HistoryError> {
-    for relative in [
-        "index.lock",
-        "HEAD.lock",
-        "config.lock",
-        "packed-refs.lock",
-        "refs/heads/main.lock",
-    ] {
-        let lock = git_dir.join(relative);
+    use rustix::{
+        fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat, unlinkat},
+        io::Errno,
+    };
+
+    let git_dir = open(
+        git_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| stale_lock_io("inspect stale Git lock directory", error))?;
+
+    'locks: for components in STALE_GIT_LOCKS {
+        let mut directory = None;
+        for &component in &components[..components.len() - 1] {
+            let parent = directory.as_ref().unwrap_or(&git_dir);
+            let opened = match openat(
+                parent,
+                component,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(opened) => opened,
+                Err(Errno::NOENT) => continue 'locks,
+                Err(Errno::LOOP | Errno::NOTDIR) => {
+                    return Err(corrupt("stale Git lock parent is not a regular directory"));
+                }
+                Err(error) => {
+                    return Err(stale_lock_io("inspect stale Git lock directory", error));
+                }
+            };
+            directory = Some(opened);
+        }
+
+        let parent = directory.as_ref().unwrap_or(&git_dir);
+        let filename = *components
+            .last()
+            .expect("stale Git lock paths have a filename");
+        let metadata = match statat(parent, filename, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(metadata) => metadata,
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(stale_lock_io("inspect stale Git lock", error)),
+        };
+        if !FileType::from_raw_mode(metadata.st_mode).is_file() {
+            return Err(corrupt("stale Git lock path is not a regular file"));
+        }
+        unlinkat(parent, filename, AtFlags::empty())
+            .map_err(|error| stale_lock_io("recover stale Git lock", error))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn recover_stale_locks(git_dir: &Path) -> Result<(), HistoryError> {
+    use std::{
+        fs::OpenOptions,
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+    };
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+    'locks: for components in STALE_GIT_LOCKS {
+        let mut directory = git_dir.to_path_buf();
+        let mut pinned_directories = Vec::with_capacity(components.len());
+        for component in std::iter::once(None)
+            .chain(components[..components.len() - 1].iter().copied().map(Some))
+        {
+            if let Some(component) = component {
+                directory.push(component);
+            }
+            let opened = match OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&directory)
+            {
+                Ok(opened) => opened,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue 'locks,
+                Err(error) => {
+                    return Err(HistoryError::Storage {
+                        operation: "inspect stale Git lock directory",
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            let metadata = opened.metadata().map_err(|error| HistoryError::Storage {
+                operation: "inspect stale Git lock directory",
+                reason: error.to_string(),
+            })?;
+            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(corrupt("stale Git lock parent is not a regular directory"));
+            }
+            pinned_directories.push(opened);
+        }
+
+        let lock = directory.join(
+            components
+                .last()
+                .expect("stale Git lock paths have a filename"),
+        );
         let metadata = match fs::symlink_metadata(&lock) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -955,7 +1060,7 @@ fn recover_stale_locks(git_dir: &Path) -> Result<(), HistoryError> {
                 });
             }
         };
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(corrupt("stale Git lock path is not a regular file"));
         }
         fs::remove_file(&lock).map_err(|error| HistoryError::Storage {
@@ -964,6 +1069,22 @@ fn recover_stale_locks(git_dir: &Path) -> Result<(), HistoryError> {
         })?;
     }
     Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn recover_stale_locks(_git_dir: &Path) -> Result<(), HistoryError> {
+    Err(HistoryError::Storage {
+        operation: "recover stale Git lock",
+        reason: "safe stale-lock recovery is unsupported on this platform".into(),
+    })
+}
+
+#[cfg(unix)]
+fn stale_lock_io(operation: &'static str, error: rustix::io::Errno) -> HistoryError {
+    HistoryError::Storage {
+        operation,
+        reason: error.to_string(),
+    }
 }
 
 fn build_tree(
