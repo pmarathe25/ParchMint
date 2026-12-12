@@ -101,7 +101,7 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
     let mut open_marks: Vec<(String, usize, PasteMarkKind)> = Vec::new();
     let mut font_spans = Vec::new();
     let mut unsafe_content_removed = false;
-    let mut omitted_images = 0;
+    let mut omitted_images = 0usize;
     let mut cursor = 0;
 
     while cursor < html.len() {
@@ -263,11 +263,7 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
                 if tag_has_attributes(raw_tag, name) {
                     unsafe_content_removed = true;
                 }
-                open_marks.push((
-                    name.into(),
-                    text_scalars,
-                    PasteMarkKind::Strikethrough,
-                ));
+                open_marks.push((name.into(), text_scalars, PasteMarkKind::Strikethrough));
             }
             (false, "span") => {
                 let mark = crate::semantic_html::parse_attributes("span", &raw_tag[name.len()..])
@@ -289,17 +285,15 @@ fn sanitize_html(html: &str) -> SanitizedPaste {
                     unsafe_content_removed = true;
                 }
             }
-            (true, "span") => {
-                match font_spans.pop() {
-                    Some(true) => {
-                        if !close_mark(name, text_scalars, &mut open_marks, &mut marks) {
-                            unsafe_content_removed = true;
-                        }
+            (true, "span") => match font_spans.pop() {
+                Some(true) => {
+                    if !close_mark(name, text_scalars, &mut open_marks, &mut marks) {
+                        unsafe_content_removed = true;
                     }
-                    Some(false) => {}
-                    None => unsafe_content_removed = true,
                 }
-            }
+                Some(false) => {}
+                None => unsafe_content_removed = true,
+            },
             (false, "a") => {
                 if let Some(link) = safe_href(raw_tag) {
                     if raw_tag.matches('=').count() != 1 {
@@ -404,10 +398,7 @@ fn close_mark(
     output: &mut Vec<PasteMark>,
 ) -> bool {
     // Crossed markup is unsafe: only the top mark can close, keeping this operation constant-time.
-    if !open
-        .last()
-        .is_some_and(|(tag, _, _)| tags_match(tag, name))
-    {
+    if !open.last().is_some_and(|(tag, _, _)| tags_match(tag, name)) {
         return false;
     }
     let (_, start, kind) = open.pop().expect("matching open mark");
@@ -562,9 +553,7 @@ mod tests {
 
     #[test]
     fn rich_paste_normalizes_crossed_marks_and_keeps_nested_aliases() {
-        let crossed = sanitize_paste(PasteSource::RichHtml(
-            "<strong><em>x</strong>y</em>",
-        ));
+        let crossed = sanitize_paste(PasteSource::RichHtml("<strong><em>x</strong>y</em>"));
         assert_eq!(crossed.text(), "xy");
         assert!(crossed.unsafe_content_removed());
         assert_eq!(
