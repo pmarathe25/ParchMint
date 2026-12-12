@@ -370,55 +370,11 @@ fn acquire_lock(
     identity: FileIdentity,
 ) -> Result<(ProjectRootCapability, ProjectLockLease), FsError> {
     let lock_path = path.join(LOCK_PATH);
-    let expected = file_identity(&lock_path)?;
-    if expected != FileIdentity::MISSING && expected.kind != 2 {
-        return Err(FsError::UnsafePath {
-            path: lock_path.display().to_string(),
-        });
-    }
-    let mut options = OpenOptions::new();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|error| FsError::io("open project lock", &lock_path, error))?;
+    let mut file = open_project_lock(&path, identity, &lock_path)?;
     file.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => FsError::Locked { path: path.clone() },
         TryLockError::Error(error) => FsError::io("acquire project lock", &lock_path, error),
     })?;
-    let opened = file
-        .metadata()
-        .map_err(|error| FsError::io("inspect open lock", &lock_path, error))?;
-    if !same_file_node(
-        file_identity_from_metadata(&opened),
-        file_identity(&lock_path)?,
-    ) || !opened.is_file()
-        || is_link(&opened)
-    {
-        return Err(FsError::UnsafePath {
-            path: lock_path.display().to_string(),
-        });
-    }
-    #[cfg(unix)]
-    let link_count = std::os::unix::fs::MetadataExt::nlink(&opened);
-    #[cfg(windows)]
-    let link_count = winapi_util::file::information(&file)
-        .map_err(|error| FsError::io("inspect lock links", &lock_path, error))?
-        .number_of_links();
-    #[cfg(any(windows, unix))]
-    if link_count != 1 {
-        return Err(FsError::UnsafePath {
-            path: lock_path.display().to_string(),
-        });
-    }
     let token = format!("{}-{:016x}", std::process::id(), next_unique_id());
     file.set_len(0)
         .map_err(|error| FsError::io("clear project lock owner", &lock_path, error))?;
@@ -440,6 +396,169 @@ fn acquire_lock(
         token,
     };
     Ok((root, lease))
+}
+
+#[cfg(unix)]
+fn open_project_lock(
+    path: &Path,
+    identity: FileIdentity,
+    lock_path: &Path,
+) -> Result<File, FsError> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = File::from(
+        open(path, directory_flags, Mode::empty()).map_err(|error| {
+            unsafe_path_or_io(
+                "open project root directory",
+                path,
+                io::Error::from_raw_os_error(error.raw_os_error()),
+            )
+        })?,
+    );
+    validate_open_directory(&root, path, Some(identity))?;
+
+    let control_path = path.join(".parchmint");
+    let control = File::from(
+        openat(&root, ".parchmint", directory_flags, Mode::empty()).map_err(|error| {
+            unsafe_path_or_io(
+                "open project control directory",
+                &control_path,
+                io::Error::from_raw_os_error(error.raw_os_error()),
+            )
+        })?,
+    );
+    validate_open_directory(&control, &control_path, None)?;
+
+    let lock = File::from(
+        openat(
+            &control,
+            "write.lock",
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_retain(0o666),
+        )
+        .map_err(|error| {
+            unsafe_path_or_io(
+                "open project lock",
+                lock_path,
+                io::Error::from_raw_os_error(error.raw_os_error()),
+            )
+        })?,
+    );
+    validate_open_lock(&lock, lock_path)?;
+    Ok(lock)
+}
+
+#[cfg(windows)]
+fn open_project_lock(
+    path: &Path,
+    identity: FileIdentity,
+    lock_path: &Path,
+) -> Result<File, FsError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let open_directory = |directory: &Path, operation: &'static str| {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        options
+            .open(directory)
+            .map_err(|error| unsafe_path_or_io(operation, directory, error))
+    };
+
+    // Omitting delete sharing pins both directories while the child lock is
+    // opened. Opening reparse points themselves lets validation reject them.
+    let root = open_directory(path, "open project root directory")?;
+    validate_open_directory(&root, path, Some(identity))?;
+    let control_path = path.join(".parchmint");
+    let control = open_directory(&control_path, "open project control directory")?;
+    validate_open_directory(&control, &control_path, None)?;
+
+    let mut options = OpenOptions::new();
+    options
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let lock = options
+        .open(lock_path)
+        .map_err(|error| unsafe_path_or_io("open project lock", lock_path, error))?;
+    validate_open_lock(&lock, lock_path)?;
+    Ok(lock)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_project_lock(
+    _path: &Path,
+    _identity: FileIdentity,
+    lock_path: &Path,
+) -> Result<File, FsError> {
+    Err(FsError::UnsafePath {
+        path: lock_path.display().to_string(),
+    })
+}
+
+fn validate_open_directory(
+    directory: &File,
+    path: &Path,
+    expected: Option<FileIdentity>,
+) -> Result<(), FsError> {
+    let metadata = directory
+        .metadata()
+        .map_err(|error| FsError::io("inspect open project directory", path, error))?;
+    if !metadata.is_dir()
+        || is_link(&metadata)
+        || expected.is_some_and(|expected| {
+            !same_file_node(file_identity_from_metadata(&metadata), expected)
+        })
+    {
+        return Err(FsError::UnsafePath {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_open_lock(file: &File, path: &Path) -> Result<(), FsError> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| FsError::io("inspect open lock", path, error))?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(FsError::UnsafePath {
+            path: path.display().to_string(),
+        });
+    }
+    #[cfg(unix)]
+    let link_count = std::os::unix::fs::MetadataExt::nlink(&metadata);
+    #[cfg(windows)]
+    let link_count = winapi_util::file::information(file)
+        .map_err(|error| FsError::io("inspect lock links", path, error))?
+        .number_of_links();
+    #[cfg(any(windows, unix))]
+    if link_count != 1 {
+        return Err(FsError::UnsafePath {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn unsafe_path_or_io(operation: &'static str, path: &Path, error: io::Error) -> FsError {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| is_link(&metadata)) {
+        FsError::UnsafePath {
+            path: path.display().to_string(),
+        }
+    } else {
+        FsError::io(operation, path, error)
+    }
 }
 
 fn read_lock_token(file: &mut File, path: &Path) -> Result<String, FsError> {

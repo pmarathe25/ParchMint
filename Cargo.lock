@@ -3588,6 +3588,7 @@ version = "0.2.1"
 dependencies = [
  "parchmint-project-format",
  "parchmint-project-repository",
+ "rustix 1.1.6",
  "sha2 0.11.0",
  "winapi-util",
 ]

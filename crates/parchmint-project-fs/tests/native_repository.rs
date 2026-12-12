@@ -358,7 +358,7 @@ fn checked_reads_reject_a_symlink_or_reparse_escape() {
 }
 
 #[test]
-fn acquiring_a_project_rejects_a_linked_lock_file() {
+fn acquiring_a_project_rejects_a_hard_linked_lock_file() {
     let parent = TestDir::new("linked-lock");
     let project = parent.join("novel");
     let files = NativeProjectFileSystem::new();
@@ -378,6 +378,58 @@ fn acquiring_a_project_rejects_a_linked_lock_file() {
     assert_eq!(fs::read(outside).unwrap(), b"existing file");
 }
 
+#[test]
+fn acquiring_a_project_rejects_a_symlinked_lock_file_without_writing_target() {
+    let parent = TestDir::new("symlinked-lock");
+    let project = parent.join("novel");
+    let files = NativeProjectFileSystem::new();
+    let (_, lease) = files
+        .create_root(UntrustedProjectPath::new(&project))
+        .unwrap();
+    drop(lease);
+    let lock = project.join(".parchmint/write.lock");
+    fs::remove_file(&lock).unwrap();
+    let outside = parent.join("unrelated");
+    fs::write(&outside, b"existing file").unwrap();
+    match symlink_file(&outside, &lock) {
+        Ok(()) => {}
+        #[cfg(windows)]
+        Err(error) if common::symlink_privilege_missing(&error) => return,
+        Err(error) => panic!("test symlink should be created: {error}"),
+    }
+
+    assert!(matches!(
+        files.acquire(UntrustedProjectPath::new(&project)),
+        Err(FsError::UnsafePath { .. })
+    ));
+    assert_eq!(fs::read(outside).unwrap(), b"existing file");
+}
+
+#[test]
+fn acquiring_a_project_rejects_a_linked_control_directory_without_writing_target() {
+    let parent = TestDir::new("linked-control-directory");
+    let project = parent.join("novel");
+    let files = NativeProjectFileSystem::new();
+    let (_, lease) = files
+        .create_root(UntrustedProjectPath::new(&project))
+        .unwrap();
+    drop(lease);
+    let control = project.join(".parchmint");
+    let outside = parent.join("external-control");
+    fs::rename(&control, &outside).unwrap();
+    fs::write(outside.join("write.lock"), b"external lock contents").unwrap();
+    symlink_dir(&outside, &control).expect("linked control directory should be created");
+
+    assert!(matches!(
+        files.acquire(UntrustedProjectPath::new(&project)),
+        Err(FsError::UnsafePath { .. })
+    ));
+    assert_eq!(
+        fs::read(outside.join("write.lock")).unwrap(),
+        b"external lock contents"
+    );
+}
+
 #[cfg(unix)]
 fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(original, link)
@@ -386,4 +438,17 @@ fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_file(original, link)
+}
+
+#[cfg(unix)]
+fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(original, link)
+}
+
+#[cfg(windows)]
+fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
+    match std::os::windows::fs::symlink_dir(original, link) {
+        Err(error) if common::symlink_privilege_missing(&error) => common::junction(original, link),
+        result => result,
+    }
 }
