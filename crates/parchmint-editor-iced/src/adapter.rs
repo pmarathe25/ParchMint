@@ -43,6 +43,8 @@ pub struct EditorResourceLimits {
     pub max_visible_blocks_per_view: usize,
     pub max_clipboard_bytes: usize,
     pub max_clipboard_scalars: usize,
+    pub max_clipboard_html_bytes: usize,
+    pub max_clipboard_html_tags: usize,
 }
 
 impl Default for EditorResourceLimits {
@@ -53,6 +55,8 @@ impl Default for EditorResourceLimits {
             max_visible_blocks_per_view: 64,
             max_clipboard_bytes: 4_000_000,
             max_clipboard_scalars: 1_000_000,
+            max_clipboard_html_bytes: 4_000_000,
+            max_clipboard_html_tags: 4_096,
         }
     }
 }
@@ -249,6 +253,12 @@ impl EditorIcedAdapter {
         }
         if config.resource_limits.max_clipboard_scalars == 0 {
             return Err(startup("the clipboard scalar limit must not be empty"));
+        }
+        if config.resource_limits.max_clipboard_html_bytes == 0 {
+            return Err(startup("the clipboard HTML byte limit must not be empty"));
+        }
+        if config.resource_limits.max_clipboard_html_tags == 0 {
+            return Err(startup("the clipboard HTML tag limit must not be empty"));
         }
         config.layout_metrics.validate().map_err(startup)?;
         Ok(Self {
@@ -947,6 +957,9 @@ impl EditorIcedAdapter {
                 "sanitized clipboard text exceeds the editor resource limit",
             ));
         }
+        if let PasteSource::RichHtml(html) = source {
+            self.validate_rich_clipboard_limits(html)?;
+        }
         let paste = sanitize_paste(source);
         if paste.text().chars().count() > self.config.resource_limits.max_clipboard_scalars {
             return Err(invalid(
@@ -954,6 +967,23 @@ impl EditorIcedAdapter {
             ));
         }
         Ok(paste)
+    }
+
+    fn validate_rich_clipboard_limits(&self, html: &str) -> Result<(), EditorError> {
+        // Both raw limits are enforced before the sanitizer allocates or parses rich content.
+        if html.len() > self.config.resource_limits.max_clipboard_html_bytes {
+            return Err(invalid("raw clipboard HTML exceeds the editor byte limit"));
+        }
+        let mut tags = 0usize;
+        for byte in html.bytes() {
+            if byte == b'<' {
+                tags += 1;
+                if tags > self.config.resource_limits.max_clipboard_html_tags {
+                    return Err(invalid("raw clipboard HTML exceeds the editor tag limit"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, AdapterRuntime>, EditorError> {
@@ -1322,6 +1352,50 @@ mod tests {
     use super::*;
     use iced::futures::executor::block_on;
     use parchmint_editor_api::DocumentId;
+
+    #[test]
+    fn rich_clipboard_limits_reject_oversized_input_and_keep_normal_markup() {
+        let adapter = EditorIcedAdapter::new(EditorIcedConfig {
+            resource_limits: EditorResourceLimits {
+                max_clipboard_scalars: 8,
+                max_clipboard_html_bytes: 16,
+                max_clipboard_html_tags: 2,
+                ..EditorResourceLimits::default()
+            },
+            ..EditorIcedConfig::default()
+        })
+        .unwrap();
+
+        let oversized = UntrustedClipboardContent::empty().with_html("<strong>x</strong>");
+        assert!(matches!(
+            adapter.sanitize_clipboard(&oversized, ClipboardPasteFormat::RichText),
+            Err(EditorError::InvalidCommand {
+                reason: "raw clipboard HTML exceeds the editor byte limit"
+            })
+        ));
+
+        let too_many_tags = UntrustedClipboardContent::empty().with_html("<b><i>x</i></b>");
+        assert!(matches!(
+            adapter.sanitize_clipboard(&too_many_tags, ClipboardPasteFormat::RichText),
+            Err(EditorError::InvalidCommand {
+                reason: "raw clipboard HTML exceeds the editor tag limit"
+            })
+        ));
+
+        let normal = UntrustedClipboardContent::empty().with_html("<b>x</b>");
+        let paste = adapter
+            .sanitize_clipboard(&normal, ClipboardPasteFormat::RichText)
+            .unwrap();
+        assert_eq!(paste.text(), "x");
+        assert_eq!(
+            paste.marks(),
+            &[parchmint_editor_core::paste::PasteMark {
+                range: EditorSelection::new(0.into(), 1.into()),
+                kind: PasteMarkKind::Bold,
+            }]
+        );
+        assert!(!paste.unsafe_content_removed());
+    }
 
     #[test]
     fn text_attachment_validation_requires_its_original_live_session() {
