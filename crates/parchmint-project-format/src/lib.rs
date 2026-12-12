@@ -207,7 +207,9 @@ impl CanonicalRelativePath {
 /// Returns the normalized lowercase key used to detect portable path aliases.
 pub fn portable_path_key(path: &str) -> String {
     let folded = path.to_lowercase();
-    ComposingNormalizer::new_nfc().normalize(&folded).to_string()
+    ComposingNormalizer::new_nfc()
+        .normalize(&folded)
+        .to_string()
 }
 
 impl fmt::Display for CanonicalRelativePath {

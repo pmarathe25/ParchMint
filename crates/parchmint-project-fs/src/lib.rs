@@ -1558,9 +1558,7 @@ fn validate_transaction_paths(path: &Path, record: &DiskTransaction) -> Result<(
         .map(|item| &item.relative)
         .chain(record.deletions.iter().map(|item| &item.relative))
     {
-        if !is_transaction_target(target)
-            || !targets.insert(portable_path_key(target.as_str()))
-        {
+        if !is_transaction_target(target) || !targets.insert(portable_path_key(target.as_str())) {
             return Err(FsError::Corrupt {
                 path: path.to_owned(),
                 reason: "reserved or duplicate transaction target".into(),
