@@ -7,6 +7,7 @@ use super::*;
 pub(super) struct SharedServices {
     pub(super) github_sync_data: std::path::PathBuf,
     pub(super) github_device_alias: Option<Arc<str>>,
+    pub(super) search_cache_root: std::path::PathBuf,
     pub(super) assistant_budget: Option<Arc<parchmint_assistant_budget::BudgetJournal>>,
     pub(super) assistant_conversations_dir: std::path::PathBuf,
     pub(super) editor: Arc<EditorIcedAdapter>,
@@ -291,6 +292,7 @@ pub(super) fn assemble_with_platform(
     let shared = Arc::new(SharedServices {
         github_device_alias: super::github_sync::device_alias(&github_sync_data),
         github_sync_data,
+        search_cache_root: paths.cache().join("search"),
         assistant_conversations_dir: paths.data().join("assistant-conversations"),
         assistant_budget: parchmint_assistant_budget::BudgetJournal::open(
             paths.data().join("assistant-usage.json"),

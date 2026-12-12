@@ -84,7 +84,7 @@ const SCHEMA: &str = r#"
     END;
 "#;
 
-/// A project-local search index whose SQLite connection stays on one worker.
+/// A per-project search index whose SQLite connection stays on one worker.
 pub struct SqliteSearchIndex {
     sender: mpsc::Sender<Command>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
@@ -101,14 +101,13 @@ struct BackgroundRebuild {
 }
 
 impl SqliteSearchIndex {
-    /// Creates a lazy index rooted at `<project>/.parchmint/cache/search.sqlite`.
+    /// Creates a lazy index at `<application-cache>/search.sqlite`.
+    ///
+    /// The caller must provide an application-owned directory dedicated to one
+    /// project, rather than a directory inside the project being indexed.
     #[must_use]
-    pub fn new(project_root: impl AsRef<Path>) -> Self {
-        let database_path = project_root
-            .as_ref()
-            .join(".parchmint")
-            .join("cache")
-            .join("search.sqlite");
+    pub fn new(application_cache: impl AsRef<Path>) -> Self {
+        let database_path = application_cache.as_ref().join("search.sqlite");
         let (sender, receiver) = mpsc::channel();
         let cancellation = Arc::new(Cancellation::default());
         let worker_cancellation = Arc::clone(&cancellation);

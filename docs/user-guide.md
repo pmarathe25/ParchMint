@@ -506,8 +506,9 @@ Close the project and copy its complete folder, including hidden files. This
 preserves current writing, saved History, and recovery data. Open the copied
 folder from the project title menu on the destination computer.
 
-The `.parchmint/cache/` directory can be rebuilt. Window and tab layout lives in
-the device's application-data directory and does not travel with the project.
+The search index is rebuilt in the device's application-cache directory and
+does not travel with the project. Window and tab layout lives in the device's
+application-data directory and does not travel with the project.
 
 ## Keyboard shortcuts
 

@@ -885,7 +885,10 @@ impl ProjectFilesystemService for ProductionProjectFilesystem {
             }
         }
         let search = Arc::new(ControlledSearch {
-            inner: SqliteSearchIndex::new(&root_path),
+            inner: SqliteSearchIndex::new(search_cache_directory(
+                &self.shared.search_cache_root,
+                project_id,
+            )),
             controls: self.shared.controls.clone(),
             live: Mutex::new(None),
         });
@@ -1807,10 +1810,34 @@ fn stable_id(namespace: &[u8], value: &[u8]) -> [u8; 16] {
     id
 }
 
+fn search_cache_directory(application_cache_root: &Path, project: ProjectId) -> PathBuf {
+    application_cache_root.join(stable_id_text(project.as_bytes()))
+}
+
 pub(super) fn history_root_id(project: ProjectId) -> u64 {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&project.as_bytes()[..8]);
     u64::from_be_bytes(bytes)
+}
+
+#[cfg(test)]
+mod search_cache_path_tests {
+    use super::*;
+
+    #[test]
+    fn search_cache_is_project_keyed_beneath_application_cache() {
+        let application_cache = Path::new("application-cache/search");
+        let project_root = Path::new("untrusted-project");
+        let project = ProjectId::from_bytes([0xab; 16]);
+
+        let cache = search_cache_directory(application_cache, project);
+
+        assert_eq!(
+            cache,
+            application_cache.join("abababababababababababababababab")
+        );
+        assert!(!cache.starts_with(project_root));
+    }
 }
 
 fn map_repository_error(error: RepositoryError) -> ProjectFilesystemError {

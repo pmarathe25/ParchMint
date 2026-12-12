@@ -34,11 +34,15 @@ impl TestProject {
     }
 
     fn index(&self) -> SqliteSearchIndex {
-        SqliteSearchIndex::new(&self.0)
+        SqliteSearchIndex::new(self.application_cache())
+    }
+
+    fn application_cache(&self) -> PathBuf {
+        self.0.join("application-cache")
     }
 
     fn cache(&self) -> PathBuf {
-        self.0.join(".parchmint/cache/search.sqlite")
+        self.application_cache().join("search.sqlite")
     }
 }
 
@@ -251,7 +255,7 @@ fn damage_cache(path: &Path, problem: SearchIndexProblem) {
 }
 
 #[test]
-fn sqlite_fts5_opens_in_the_project_cache() {
+fn sqlite_fts5_opens_in_the_supplied_application_cache() {
     let project = TestProject::new("fts5");
     let index = project.index();
     open(
@@ -267,7 +271,7 @@ fn sqlite_fts5_opens_in_the_project_cache() {
     assert_eq!(sink.hit_count(), 1);
     assert!(
         project.cache().is_file(),
-        "the index must use the project cache path"
+        "the index must use the supplied application cache path"
     );
 }
 
