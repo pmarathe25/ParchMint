@@ -941,8 +941,10 @@ fn save_original_copy(
 }
 
 pub(super) struct NativeExportSink {
-    target: PathBuf,
+    directory: ExportDirectory,
+    #[cfg(test)]
     pub(super) temporary: PathBuf,
+    temporary_name: String,
     file: Option<fs::File>,
     expected_name: String,
     started: bool,
@@ -960,22 +962,6 @@ impl NativeExportSink {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .ok_or_else(|| export_sink_error("authorize", "target has no parent directory"))?;
-        let parent_metadata = fs::symlink_metadata(parent)
-            .map_err(|error| export_sink_error("authorize", error.to_string()))?;
-        if !parent_metadata.is_dir() || parent_metadata.file_type().is_symlink() {
-            return Err(export_sink_error(
-                "authorize",
-                "target parent is not a direct directory",
-            ));
-        }
-        if let Ok(metadata) = fs::symlink_metadata(path)
-            && (!metadata.is_file() || metadata.file_type().is_symlink())
-        {
-            return Err(export_sink_error(
-                "authorize",
-                "existing target is not a direct regular file",
-            ));
-        }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -985,21 +971,34 @@ impl NativeExportSink {
         // The export planner accepts a portable name, never the OS path.
         parchmint_export_api::ExportTargetCapability::checked(&name)
             .map_err(|issue| ExportError::Validation(ExportValidationReport::from_issue(issue)))?;
+        let directory = ExportDirectory::open(parent)
+            .map_err(|error| export_sink_error("authorize", error.to_string()))?;
+        if !directory
+            .target_is_direct_regular_or_missing(&name)
+            .map_err(|error| export_sink_error("authorize", error.to_string()))?
+        {
+            return Err(export_sink_error(
+                "authorize",
+                "existing target is not a direct regular file",
+            ));
+        }
         static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(1);
         let sequence = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(
+        let temporary_name = format!(
             ".{name}.parchmint-export-{}-{sequence}.tmp",
             std::process::id()
-        ));
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
+        );
+        #[cfg(test)]
+        let temporary = parent.join(&temporary_name);
+        let file = directory
+            .create_new(&temporary_name)
             .map_err(|error| export_sink_error("authorize", error.to_string()))?;
         Ok((
             Self {
-                target: path.to_path_buf(),
+                directory,
+                #[cfg(test)]
                 temporary,
+                temporary_name,
                 file: Some(file),
                 expected_name: name.clone(),
                 started: false,
@@ -1039,13 +1038,14 @@ impl ExportSink for NativeExportSink {
             .and_then(|_| file.sync_all())
             .map_err(|error| export_sink_error("finish", error.to_string()))?;
         drop(file);
-        fs::rename(&self.temporary, &self.target)
+        self.directory
+            .rename(&self.temporary_name, &self.expected_name)
             .map_err(|error| export_sink_error("finish", error.to_string()))
     }
 
     fn abort(&mut self) {
-        self.file.take();
-        let _ = fs::remove_file(&self.temporary);
+        drop(self.file.take());
+        let _ = self.directory.remove_file(&self.temporary_name);
     }
 }
 
@@ -1055,6 +1055,215 @@ impl Drop for NativeExportSink {
             self.abort();
         }
     }
+}
+
+#[cfg(unix)]
+struct ExportDirectory {
+    path: PathBuf,
+    handle: fs::File,
+}
+
+#[cfg(unix)]
+impl ExportDirectory {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+
+        let handle = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(fs::File::from)
+        .map_err(std::io::Error::from)?;
+        let directory = Self {
+            path: path.to_path_buf(),
+            handle,
+        };
+        directory.verify()?;
+        Ok(directory)
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let current = fs::symlink_metadata(&self.path)?;
+        let retained = self.handle.metadata()?;
+        if !current.is_dir()
+            || current.file_type().is_symlink()
+            || (current.dev(), current.ino()) != (retained.dev(), retained.ino())
+        {
+            return Err(changed_export_directory());
+        }
+        Ok(())
+    }
+
+    fn target_is_direct_regular_or_missing(&self, name: &str) -> std::io::Result<bool> {
+        use rustix::fs::{AtFlags, FileType};
+
+        self.verify()?;
+        match rustix::fs::statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile),
+            Err(rustix::io::Errno::NOENT) => Ok(true),
+            Err(error) => Err(std::io::Error::from(error)),
+        }
+    }
+
+    fn create_new(&self, name: &str) -> std::io::Result<fs::File> {
+        use rustix::fs::{Mode, OFlags};
+
+        self.verify()?;
+        rustix::fs::openat(
+            &self.handle,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
+        )
+        .map(fs::File::from)
+        .map_err(std::io::Error::from)
+    }
+
+    fn rename(&self, temporary: &str, target: &str) -> std::io::Result<()> {
+        self.verify()?;
+        rustix::fs::renameat(&self.handle, temporary, &self.handle, target)
+            .map_err(std::io::Error::from)
+    }
+
+    fn remove_file(&self, name: &str) -> std::io::Result<()> {
+        rustix::fs::unlinkat(&self.handle, name, rustix::fs::AtFlags::empty())
+            .map_err(std::io::Error::from)
+    }
+}
+
+#[cfg(windows)]
+struct ExportDirectory {
+    selected_path: PathBuf,
+    path: PathBuf,
+    guards: Vec<WindowsDirectoryGuard>,
+}
+
+#[cfg(windows)]
+impl ExportDirectory {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        windows_direct_directory(path)?;
+        let canonical = fs::canonicalize(path)?;
+        let mut components = canonical
+            .ancestors()
+            .filter(|component| !component.as_os_str().is_empty())
+            .collect::<Vec<_>>();
+        components.reverse();
+        let guards = components
+            .into_iter()
+            .filter(|component| component.parent().is_some())
+            .map(WindowsDirectoryGuard::open)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let directory = Self {
+            selected_path: path.to_path_buf(),
+            path: canonical,
+            guards,
+        };
+        directory.verify()?;
+        Ok(directory)
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        windows_direct_directory(&self.selected_path)?;
+        if self.guards.is_empty() {
+            return windows_direct_directory(&self.path);
+        }
+        for guard in &self.guards {
+            guard.verify()?;
+        }
+        if same_file::Handle::from_path(&self.selected_path)?
+            != same_file::Handle::from_path(&self.path)?
+        {
+            return Err(changed_export_directory());
+        }
+        Ok(())
+    }
+
+    fn target_is_direct_regular_or_missing(&self, name: &str) -> std::io::Result<bool> {
+        use std::os::windows::fs::MetadataExt;
+
+        self.verify()?;
+        match fs::symlink_metadata(self.path.join(name)) {
+            Ok(metadata) => Ok(metadata.is_file() && metadata.file_attributes() & 0x400 == 0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn create_new(&self, name: &str) -> std::io::Result<fs::File> {
+        self.verify()?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))
+    }
+
+    fn rename(&self, temporary: &str, target: &str) -> std::io::Result<()> {
+        self.verify()?;
+        fs::rename(self.path.join(temporary), self.path.join(target))
+    }
+
+    fn remove_file(&self, name: &str) -> std::io::Result<()> {
+        self.verify()?;
+        fs::remove_file(self.path.join(name))
+    }
+}
+
+#[cfg(windows)]
+struct WindowsDirectoryGuard {
+    path: PathBuf,
+    handle: fs::File,
+}
+
+#[cfg(windows)]
+impl WindowsDirectoryGuard {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        windows_direct_directory(path)?;
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            // Open the directory itself and reject replacement while retained.
+            .custom_flags(0x0200_0000 | 0x0020_0000)
+            .share_mode(0x0000_0001 | 0x0000_0002);
+        let guard = Self {
+            path: path.to_path_buf(),
+            handle: options.open(path)?,
+        };
+        guard.verify()?;
+        Ok(guard)
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        windows_direct_directory(&self.path)?;
+        let retained = self
+            .handle
+            .try_clone()
+            .and_then(same_file::Handle::from_file)?;
+        let current = same_file::Handle::from_path(&self.path)?;
+        if retained != current {
+            return Err(changed_export_directory());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_direct_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+        return Err(changed_export_directory());
+    }
+    Ok(())
+}
+
+fn changed_export_directory() -> std::io::Error {
+    std::io::Error::other("target parent changed or is not a direct directory")
 }
 
 fn export_sink_error(operation: &'static str, reason: impl Into<String>) -> ExportError {
@@ -1221,5 +1430,74 @@ mod research_original_copy_tests {
         fs::remove_file(existing).unwrap();
         fs::remove_dir(project).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod native_export_security_tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_parent_cannot_redirect_export_publication() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "parchmint-export-parent-swap-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let selected = root.join("selected");
+        let retained = root.join("retained");
+        let redirected = root.join("redirected");
+        fs::create_dir_all(&selected).unwrap();
+        fs::create_dir(&redirected).unwrap();
+        let target = selected.join("manuscript.html");
+        let (mut sink, name, _) = NativeExportSink::acquire(&target).unwrap();
+        let capability = parchmint_export_api::ExportTargetCapability::checked(&name).unwrap();
+        sink.start(&capability).unwrap();
+        sink.write_chunk(b"authored manuscript").unwrap();
+
+        fs::rename(&selected, &retained).unwrap();
+        symlink(&redirected, &selected).unwrap();
+        assert!(sink.finish().is_err());
+        sink.abort();
+
+        assert!(!redirected.join("manuscript.html").exists());
+        assert!(!retained.join("manuscript.html").exists());
+        assert!(fs::read_dir(&retained).unwrap().next().is_none());
+        fs::remove_file(&selected).unwrap();
+        fs::remove_dir(&retained).unwrap();
+        fs::remove_dir(&redirected).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retained_parent_blocks_replacement_and_allows_export() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "parchmint-export-parent-lock-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let selected = root.join("selected");
+        let moved = root.join("moved");
+        fs::create_dir_all(&selected).unwrap();
+        let target = selected.join("manuscript.html");
+        let (mut sink, name, _) = NativeExportSink::acquire(&target).unwrap();
+        let capability = parchmint_export_api::ExportTargetCapability::checked(&name).unwrap();
+        sink.start(&capability).unwrap();
+        sink.write_chunk(b"authored manuscript").unwrap();
+
+        assert!(fs::rename(&selected, &moved).is_err());
+        sink.finish().unwrap();
+
+        drop(sink);
+        assert_eq!(fs::read(&target).unwrap(), b"authored manuscript");
+        fs::remove_file(&target).unwrap();
+        fs::remove_dir(&selected).unwrap();
+        fs::remove_dir(&root).unwrap();
     }
 }

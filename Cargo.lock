@@ -3454,6 +3454,8 @@ dependencies = [
  "parchmint-ui-iced",
  "parchmint-workspace-state",
  "reqwest",
+ "rustix 1.1.6",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.11.0",
