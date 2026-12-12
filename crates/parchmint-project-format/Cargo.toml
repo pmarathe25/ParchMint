@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+icu_normalizer.workspace = true
 parchmint-contracts = { path = "../parchmint-contracts" }
 parchmint-domain = { path = "../parchmint-domain" }
 serde_json.workspace = true

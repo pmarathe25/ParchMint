@@ -14,7 +14,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use parchmint_project_format::{CanonicalCodec, CanonicalRelativePath, ProjectFormatCodec};
+use parchmint_project_format::{
+    CanonicalCodec, CanonicalRelativePath, ProjectFormatCodec, portable_path_key,
+};
 use parchmint_project_repository::{
     Abandonment, AtomicWritePlan, AtomicWriter, CommitReceipt, CreateProject, DocumentId,
     OpenProject, ProjectPath, ProjectRepository, ProjectRootCapability as ContractRoot,
@@ -849,10 +851,6 @@ fn copy_to_new_synced(path: &Path, mut source: impl Read) -> Result<(), FsError>
         .map_err(|error| FsError::io("flush file", path, error))
 }
 
-fn portable_key(path: &str) -> String {
-    path.chars().flat_map(char::to_lowercase).collect()
-}
-
 fn validate_manifest(codec: &ProjectFormatCodec, bytes: &[u8]) -> Result<(), String> {
     codec
         .decode_manifest(bytes)
@@ -884,7 +882,7 @@ fn validate_plan_paths(plan: &AtomicWritePlan) -> Result<ValidatedPlanPaths, Wri
         if !is_transaction_target(&path) {
             return Err(WriteError::UnsafePath(path.to_string()));
         }
-        let key = portable_key(path.as_str());
+        let key = portable_path_key(path.as_str());
         if let Some(first) = seen.insert(key, path.as_str().to_owned()) {
             return Err(WriteError::UnsafePath(format!(
                 "portable path collision between {first:?} and {:?}",
@@ -900,7 +898,7 @@ fn validate_plan_paths(plan: &AtomicWritePlan) -> Result<ValidatedPlanPaths, Wri
         if !is_transaction_target(&path) {
             return Err(WriteError::UnsafePath(path.to_string()));
         }
-        let key = portable_key(path.as_str());
+        let key = portable_path_key(path.as_str());
         if let Some(first) = seen.insert(key, path.as_str().to_owned()) {
             return Err(WriteError::UnsafePath(format!(
                 "portable path collision between {first:?} and {:?}",
@@ -916,7 +914,7 @@ fn validate_plan_paths(plan: &AtomicWritePlan) -> Result<ValidatedPlanPaths, Wri
 }
 
 fn ensure_portable_component(directory: &Path, requested: &str) -> Result<(), FsError> {
-    let requested_key = portable_key(requested);
+    let requested_key = portable_path_key(requested);
     let mut exact_name = false;
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -938,7 +936,7 @@ fn ensure_portable_component(directory: &Path, requested: &str) -> Result<(), Fs
         let collides = if name.is_ascii() && requested.is_ascii() {
             name.eq_ignore_ascii_case(requested)
         } else {
-            portable_key(name) == requested_key
+            portable_path_key(name) == requested_key
         };
         if collides {
             return Err(FsError::UnsafePath {
@@ -1739,7 +1737,7 @@ fn validate_transaction_paths(path: &Path, record: &DiskTransaction) -> Result<(
         .map(|item| &item.relative)
         .chain(record.deletions.iter().map(|item| &item.relative))
     {
-        if !is_transaction_target(target) || !targets.insert(portable_key(target.as_str())) {
+        if !is_transaction_target(target) || !targets.insert(portable_path_key(target.as_str())) {
             return Err(FsError::Corrupt {
                 path: path.to_owned(),
                 reason: "reserved or duplicate transaction target".into(),
@@ -2240,7 +2238,7 @@ impl<F: ProjectFileSystem> ProjectRepository for FsProjectRepository<F> {
                 .map_err(|error| RepositoryError::UnsafePath {
                     path: error.to_string(),
                 })?;
-            if !seen.insert(portable_key(relative.as_str())) {
+            if !seen.insert(portable_path_key(relative.as_str())) {
                 return Err(RepositoryError::UnsafePath {
                     path: relative.to_string(),
                 });
@@ -2364,7 +2362,7 @@ fn scan_document_index(
                     path: error.to_string(),
                 }
             })?;
-        if !portable_names.insert(portable_key(relative.as_str())) {
+        if !portable_names.insert(portable_path_key(relative.as_str())) {
             return Err(FsError::UnsafePath {
                 path: relative.to_string(),
             });
