@@ -3545,6 +3545,7 @@ dependencies = [
  "parchmint-project-fs",
  "parchmint-project-repository",
  "parchmint-save",
+ "rustix 1.1.6",
  "tempfile",
 ]
 
