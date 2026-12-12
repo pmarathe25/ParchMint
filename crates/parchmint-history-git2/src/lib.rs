@@ -968,15 +968,10 @@ fn recover_stale_locks(git_dir: &Path) -> Result<(), HistoryError> {
                 Ok(opened) => opened,
                 Err(Errno::NOENT) => continue 'locks,
                 Err(Errno::LOOP | Errno::NOTDIR) => {
-                    return Err(corrupt(
-                        "stale Git lock parent is not a regular directory",
-                    ));
+                    return Err(corrupt("stale Git lock parent is not a regular directory"));
                 }
                 Err(error) => {
-                    return Err(stale_lock_io(
-                        "inspect stale Git lock directory",
-                        error,
-                    ));
+                    return Err(stale_lock_io("inspect stale Git lock directory", error));
                 }
             };
             directory = Some(opened);
@@ -1016,12 +1011,9 @@ fn recover_stale_locks(git_dir: &Path) -> Result<(), HistoryError> {
     'locks: for components in STALE_GIT_LOCKS {
         let mut directory = git_dir.to_path_buf();
         let mut pinned_directories = Vec::with_capacity(components.len());
-        for component in std::iter::once(None).chain(
-            components[..components.len() - 1]
-                .iter()
-                .copied()
-                .map(Some),
-        ) {
+        for component in std::iter::once(None)
+            .chain(components[..components.len() - 1].iter().copied().map(Some))
+        {
             if let Some(component) = component {
                 directory.push(component);
             }
@@ -1044,12 +1036,9 @@ fn recover_stale_locks(git_dir: &Path) -> Result<(), HistoryError> {
                 operation: "inspect stale Git lock directory",
                 reason: error.to_string(),
             })?;
-            if !metadata.is_dir()
-                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             {
-                return Err(corrupt(
-                    "stale Git lock parent is not a regular directory",
-                ));
+                return Err(corrupt("stale Git lock parent is not a regular directory"));
             }
             pinned_directories.push(opened);
         }
@@ -1069,9 +1058,7 @@ fn recover_stale_locks(git_dir: &Path) -> Result<(), HistoryError> {
                 });
             }
         };
-        if !metadata.is_file()
-            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(corrupt("stale Git lock path is not a regular file"));
         }
         fs::remove_file(&lock).map_err(|error| HistoryError::Storage {
