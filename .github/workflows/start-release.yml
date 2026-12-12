@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: start-release-${{ github.ref_name }}
@@ -61,8 +60,3 @@ jobs:
             git tag -a "$RELEASE_TAG" "$GITHUB_SHA" -m "ParchMint ${RELEASE_TAG#v}"
             git push origin "$RELEASE_TAG"
           fi
-      - name: Run release checks and publication on the tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
-        run: gh workflow run ci.yml --ref "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"

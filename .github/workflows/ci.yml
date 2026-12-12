@@ -16,8 +16,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
     paths:
       - ".cargo/**"
       - ".agents/skills/**"
@@ -30,6 +28,11 @@ on:
       - "tests/**"
       - "third_party/**"
   workflow_dispatch:
+  workflow_run:
+    workflows:
+      - Start release
+    types:
+      - completed
 
 permissions:
   contents: read
@@ -39,6 +42,76 @@ env:
   CARGO_BUILD_JOBS: "1"
 
 jobs:
+  release_provenance:
+    name: Authorize release provenance
+    runs-on: ubuntu-latest
+    outputs:
+      release_commit: ${{ steps.authorize.outputs.release_commit }}
+      release_tag: ${{ steps.authorize.outputs.release_tag }}
+    steps:
+      - name: Check out trusted release controller
+        if: github.event_name == 'workflow_run'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Authorize completed release intent
+        if: github.event_name == 'workflow_run'
+        id: authorize
+        env:
+          RELEASE_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RELEASE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RELEASE_EVENT: ${{ github.event.workflow_run.event }}
+          RELEASE_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_CONCLUSION" != success ] || [ "$RELEASE_EVENT" != push ]; then
+            echo "::error::Release publication requires a successful Start release push run"
+            exit 1
+          fi
+          if [ "$RELEASE_REPOSITORY" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::Release publication requires intent from this repository"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_BRANCH" =~ ^release/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Release intent must use a numeric release/vMAJOR.MINOR.PATCH branch"
+            exit 1
+          fi
+          release_tag="${BASH_REMATCH[1]}"
+          if [[ ! "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Release intent supplied an invalid commit"
+            exit 1
+          fi
+
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          main_commit=$(git rev-parse refs/remotes/origin/main)
+          if [ "$RELEASE_COMMIT" != "$GITHUB_SHA" ] || [ "$RELEASE_COMMIT" != "$main_commit" ]; then
+            echo "::error::Release intent must point to the trusted current main commit"
+            exit 1
+          fi
+
+          git fetch --no-tags origin "+refs/tags/$release_tag:refs/tags/$release_tag"
+          if [ "$(git cat-file -t "refs/tags/$release_tag")" != tag ] || \
+            [ "$(git rev-parse "refs/tags/$release_tag^{commit}")" != "$RELEASE_COMMIT" ]; then
+            echo "::error::Release tag must be annotated and point to the authorized main commit"
+            exit 1
+          fi
+
+          version=$(python - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          print(tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])
+          PY
+          )
+          if [ "$release_tag" != "v$version" ]; then
+            echo "::error::Release tag must match the trusted Cargo.toml version"
+            exit 1
+          fi
+          echo "release_commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+
   workspace:
     name: ${{ matrix.os }} / workspace
     runs-on: ${{ matrix.os }}
@@ -101,6 +174,7 @@ jobs:
 
   release:
     name: ${{ matrix.platform }} / native package
+    needs: release_provenance
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -125,6 +199,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release_provenance.outputs.release_commit || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -149,7 +225,7 @@ jobs:
       - name: Fetch locked sources for dependency notices
         run: cargo +$RUST_TOOLCHAIN fetch --locked
       - name: Configure macOS distribution signing
-        if: matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v')
+        if: matrix.platform == 'macos' && needs.release_provenance.outputs.release_tag != ''
         env:
           CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -159,7 +235,7 @@ jobs:
           TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
         run: python packaging/macos_signing.py
       - name: Configure Windows distribution signing
-        if: matrix.platform == 'windows' && startsWith(github.ref, 'refs/tags/v')
+        if: matrix.platform == 'windows' && needs.release_provenance.outputs.release_tag != ''
         shell: pwsh
         env:
           CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
@@ -218,10 +294,10 @@ jobs:
             if ($uninstall.ExitCode -notin @(0, 3010)) { throw "MSI removal failed: $($uninstall.ExitCode)" }
           }
       - name: Remove temporary macOS signing keychain
-        if: always() && matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v')
+        if: always() && matrix.platform == 'macos' && needs.release_provenance.outputs.release_tag != ''
         run: security delete-keychain "$RUNNER_TEMP/parchmint-signing.keychain-db" || true
       - name: Remove Windows signing certificate
-        if: always() && matrix.platform == 'windows' && startsWith(github.ref, 'refs/tags/v')
+        if: always() && matrix.platform == 'windows' && needs.release_provenance.outputs.release_tag != ''
         shell: pwsh
         run: |
           if ($env:PARCHMINT_WINDOWS_SIGNING_THUMBPRINT) {
@@ -239,15 +315,13 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [workspace, release]
-    if: >-
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      startsWith(github.ref, 'refs/tags/v')
+    needs: [release_provenance, workspace, release]
+    if: needs.release_provenance.outputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_TAG: ${{ needs.release_provenance.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
