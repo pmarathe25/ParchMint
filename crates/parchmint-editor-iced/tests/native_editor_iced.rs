@@ -5,9 +5,12 @@ mod fixtures;
 use iced_test::futures::futures::executor::block_on;
 use parchmint_editor_api::{
     DocumentPosition, EditorAdapter, EditorCommand, EditorCommandKind, EditorCommandOrigin,
-    EditorRevision, EditorSelection,
+    EditorError, EditorRevision, EditorSelection,
 };
-use parchmint_editor_iced::{EditorViewport, MountedViewPresentation};
+use parchmint_editor_iced::{
+    EditorIcedAdapter, EditorIcedConfig, EditorResourceLimits, EditorViewport,
+    MountedViewPresentation,
+};
 use parchmint_platform_api::UntrustedClipboardContent;
 
 use fixtures::{adapter_with_cache_limit, block, mount, open, view, visible};
@@ -324,6 +327,110 @@ fn rich_and_plain_paste_are_distinct_revision_checked_transactions() {
         .expect("plain paste");
     assert_eq!(
         block_on(adapter.project(session, EditorRevision::from(3)))
+            .expect("plain projection")
+            .body(),
+        "<p>Keep</p>"
+    );
+}
+
+#[test]
+fn rich_and_plain_paste_reject_oversized_text_without_mutating_editor_state() {
+    let adapter = EditorIcedAdapter::new(EditorIcedConfig {
+        resource_limits: EditorResourceLimits {
+            max_clipboard_bytes: 64,
+            max_clipboard_scalars: 4,
+            ..EditorResourceLimits::default()
+        },
+        ..EditorIcedConfig::default()
+    })
+    .expect("adapter");
+    let session = open(&adapter, "<p>base</p>");
+    mount(&adapter, session.clone(), view(1));
+    let source = UntrustedClipboardContent::empty()
+        .with_plain_text("12345")
+        .with_html("<strong>12345</strong>");
+
+    assert!(matches!(
+        adapter.paste_untrusted_at(
+            session.clone(),
+            view(1),
+            EditorSelection::default(),
+            EditorRevision::default(),
+            &source,
+        ),
+        Err(EditorError::InvalidCommand { reason })
+            if reason == "sanitized clipboard text exceeds the editor resource limit"
+    ));
+    assert!(matches!(
+        adapter.paste_untrusted_plain_at(
+            session.clone(),
+            view(1),
+            EditorSelection::default(),
+            EditorRevision::default(),
+            &source,
+        ),
+        Err(EditorError::InvalidCommand { reason })
+            if reason == "sanitized clipboard text exceeds the editor resource limit"
+    ));
+    assert_eq!(
+        adapter.revision(session.clone()).expect("revision"),
+        EditorRevision::default()
+    );
+    assert_eq!(
+        adapter
+            .selection(session.clone(), view(1))
+            .expect("selection"),
+        EditorSelection::default()
+    );
+    assert_eq!(
+        block_on(adapter.project(session, EditorRevision::default()))
+            .expect("unchanged projection")
+            .body(),
+        "<p>base</p>"
+    );
+}
+
+#[test]
+fn clipboard_byte_limit_precedes_rich_parsing_without_rejecting_selected_plain_text() {
+    let adapter = EditorIcedAdapter::new(EditorIcedConfig {
+        resource_limits: EditorResourceLimits {
+            max_clipboard_bytes: 16,
+            max_clipboard_scalars: 4,
+            ..EditorResourceLimits::default()
+        },
+        ..EditorIcedConfig::default()
+    })
+    .expect("adapter");
+    let session = open(&adapter, "<p></p>");
+    mount(&adapter, session.clone(), view(1));
+    let source = UntrustedClipboardContent::empty()
+        .with_plain_text("Keep")
+        .with_html("<strong>Keep</strong>");
+
+    assert!(matches!(
+        adapter.paste_untrusted_at(
+            session.clone(),
+            view(1),
+            EditorSelection::default(),
+            EditorRevision::default(),
+            &source,
+        ),
+        Err(EditorError::InvalidCommand { reason })
+            if reason == "raw clipboard data exceeds the editor resource limit"
+    ));
+    let paste = adapter
+        .paste_untrusted_plain_at(
+            session.clone(),
+            view(1),
+            EditorSelection::default(),
+            EditorRevision::default(),
+            &source,
+        )
+        .expect("bounded plain paste");
+    assert_eq!(paste.text(), "Keep");
+    assert!(paste.marks().is_empty());
+    assert_eq!(
+        block_on(adapter.project(session, EditorRevision::from(1)))
             .expect("plain projection")
             .body(),
         "<p>Keep</p>"

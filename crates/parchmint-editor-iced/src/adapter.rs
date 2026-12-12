@@ -41,6 +41,7 @@ pub struct EditorResourceLimits {
     pub max_sessions: usize,
     pub max_views_per_session: usize,
     pub max_visible_blocks_per_view: usize,
+    pub max_clipboard_bytes: usize,
     pub max_clipboard_scalars: usize,
 }
 
@@ -50,9 +51,16 @@ impl Default for EditorResourceLimits {
             max_sessions: 64,
             max_views_per_session: 2,
             max_visible_blocks_per_view: 64,
+            max_clipboard_bytes: 4_000_000,
             max_clipboard_scalars: 1_000_000,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardPasteFormat {
+    RichText,
+    PlainText,
 }
 
 /// Construction settings expressed entirely in ParchMint-owned values.
@@ -235,6 +243,9 @@ impl EditorIcedAdapter {
         }
         if config.resource_limits.max_visible_blocks_per_view == 0 {
             return Err(startup("the visible-block cache must not be empty"));
+        }
+        if config.resource_limits.max_clipboard_bytes == 0 {
+            return Err(startup("the clipboard byte limit must not be empty"));
         }
         if config.resource_limits.max_clipboard_scalars == 0 {
             return Err(startup("the clipboard scalar limit must not be empty"));
@@ -573,7 +584,7 @@ impl EditorIcedAdapter {
         view: ViewId,
         source: &UntrustedClipboardContent,
     ) -> Result<SanitizedPaste, EditorError> {
-        let paste = self.sanitize_clipboard(source)?;
+        let paste = self.sanitize_clipboard(source, ClipboardPasteFormat::RichText)?;
         if !paste.text().is_empty() {
             let selection = self.selection(session.clone(), view)?;
             let revision = self.revision(session.clone())?;
@@ -592,7 +603,7 @@ impl EditorIcedAdapter {
         expected_revision: EditorRevision,
         source: &UntrustedClipboardContent,
     ) -> Result<SanitizedPaste, EditorError> {
-        let paste = self.sanitize_clipboard(source)?;
+        let paste = self.sanitize_clipboard(source, ClipboardPasteFormat::RichText)?;
         if !paste.text().is_empty() {
             self.replace_sanitized_selection_at(
                 session,
@@ -615,11 +626,7 @@ impl EditorIcedAdapter {
         expected_revision: EditorRevision,
         source: &UntrustedClipboardContent,
     ) -> Result<SanitizedPaste, EditorError> {
-        let paste = if let Some(plain) = source.plain_text() {
-            sanitize_paste(PasteSource::PlainText(plain))
-        } else {
-            self.sanitize_clipboard(source)?
-        };
+        let paste = self.sanitize_clipboard(source, ClipboardPasteFormat::PlainText)?;
         if !paste.text().is_empty() {
             self.replace_selection_at(session, view, selection, expected_revision, paste.text())?;
         }
@@ -909,14 +916,38 @@ impl EditorIcedAdapter {
     fn sanitize_clipboard(
         &self,
         source: &UntrustedClipboardContent,
+        format: ClipboardPasteFormat,
     ) -> Result<SanitizedPaste, EditorError> {
-        let paste = if let Some(html) = source.html() {
-            sanitize_paste(PasteSource::RichHtml(html))
-        } else {
-            sanitize_paste(PasteSource::PlainText(
-                source.plain_text().unwrap_or_default(),
-            ))
+        let source = match format {
+            ClipboardPasteFormat::RichText => source
+                .html()
+                .map(PasteSource::RichHtml)
+                .or_else(|| source.plain_text().map(PasteSource::PlainText)),
+            ClipboardPasteFormat::PlainText => source
+                .plain_text()
+                .map(PasteSource::PlainText)
+                .or_else(|| source.html().map(PasteSource::RichHtml)),
+        }
+        .unwrap_or(PasteSource::PlainText(""));
+        let raw = match source {
+            PasteSource::PlainText(text) | PasteSource::RichHtml(text) => text,
         };
+        if raw.len() > self.config.resource_limits.max_clipboard_bytes {
+            return Err(invalid(
+                "raw clipboard data exceeds the editor resource limit",
+            ));
+        }
+        if let PasteSource::PlainText(text) = source
+            && normalized_plain_text_exceeds_limit(
+                text,
+                self.config.resource_limits.max_clipboard_scalars,
+            )
+        {
+            return Err(invalid(
+                "sanitized clipboard text exceeds the editor resource limit",
+            ));
+        }
+        let paste = sanitize_paste(source);
         if paste.text().chars().count() > self.config.resource_limits.max_clipboard_scalars {
             return Err(invalid(
                 "sanitized clipboard text exceeds the editor resource limit",
@@ -1249,6 +1280,21 @@ fn relayout_all(
         )?;
     }
     Ok(())
+}
+
+fn normalized_plain_text_exceeds_limit(text: &str, max_scalars: usize) -> bool {
+    let mut characters = text.chars().peekable();
+    let mut normalized_scalars = 0usize;
+    while let Some(character) = characters.next() {
+        if character == '\r' && characters.peek() == Some(&'\n') {
+            characters.next();
+        }
+        normalized_scalars += 1;
+        if normalized_scalars > max_scalars {
+            return true;
+        }
+    }
+    false
 }
 
 fn paste_mark(kind: &PasteMarkKind) -> SemanticInlineMark {
