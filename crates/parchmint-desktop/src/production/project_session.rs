@@ -1820,6 +1820,19 @@ pub(super) fn history_root_id(project: ProjectId) -> u64 {
     u64::from_be_bytes(bytes)
 }
 
+fn map_repository_error(error: RepositoryError) -> ProjectFilesystemError {
+    match error {
+        RepositoryError::Locked { path } => ProjectFilesystemError::Locked {
+            path: path.as_path().to_path_buf(),
+        },
+        other => ProjectFilesystemError::failed("open", other.to_string()),
+    }
+}
+
+fn injected_failure(operation: &'static str, kind: ProductionFaultKind) -> ProjectFilesystemError {
+    ProjectFilesystemError::failed(operation, format!("injected {kind:?} fault"))
+}
+
 #[cfg(test)]
 mod search_cache_path_tests {
     use super::*;
@@ -1838,17 +1851,4 @@ mod search_cache_path_tests {
         );
         assert!(!cache.starts_with(project_root));
     }
-}
-
-fn map_repository_error(error: RepositoryError) -> ProjectFilesystemError {
-    match error {
-        RepositoryError::Locked { path } => ProjectFilesystemError::Locked {
-            path: path.as_path().to_path_buf(),
-        },
-        other => ProjectFilesystemError::failed("open", other.to_string()),
-    }
-}
-
-fn injected_failure(operation: &'static str, kind: ProductionFaultKind) -> ProjectFilesystemError {
-    ProjectFilesystemError::failed(operation, format!("injected {kind:?} fault"))
 }
