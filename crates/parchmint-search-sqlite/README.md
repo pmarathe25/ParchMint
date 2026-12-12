@@ -6,13 +6,14 @@ SQL, connections, rows, statements, and SQLite errors remain private.
 
 ## Interface and storage
 
-`SqliteSearchIndex::new` accepts a project directory. See [lib.rs](src/lib.rs)
-for methods and [Cargo.toml](Cargo.toml) for the pinned `rusqlite` dependency.
-Startup creates an FTS5 table and fails if FTS5 is unavailable.
+`SqliteSearchIndex::new` accepts an application-owned cache directory dedicated
+to one project. See [lib.rs](src/lib.rs) for methods and
+[Cargo.toml](Cargo.toml) for the pinned `rusqlite` dependency. Startup creates
+an FTS5 table and fails if FTS5 is unavailable.
 
-The database is `.parchmint/cache/search.sqlite`, excluded from History and
-rebuildable from current project text. Corruption, an incompatible schema, or a
-failed integrity check triggers deletion and rebuilding.
+The database is `search.sqlite` in that cache directory and is rebuildable from
+current project text. Corruption, an incompatible schema, or a failed integrity
+check triggers deletion and rebuilding.
 
 ## Query implementation
 

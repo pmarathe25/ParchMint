@@ -43,7 +43,7 @@ presentation state and calls those adapters through their interfaces.
 | Current saved project | `project.toml` and its listed resources; project-format defines encoding and project-fs writes files |
 | Older saved states | App-managed Git repository at the project root; History adds checkpoints |
 | Unsaved recovery records | `.parchmint/recovery/`; recovery-fs persists journal records |
-| Rebuildable search index | `.parchmint/cache/search.sqlite`; search-sqlite maintains it |
+| Rebuildable search index | Application-cache directory, keyed by project ID and validated project location |
 | Tabs, panes, scroll, and layout | Application-data directory, keyed by project ID; workspace-state persists it |
 | Appearance, global dictionary, recent projects | Application preference file; preferences serializes changes |
 | Assistant credentials | OS credential store or explicit session-only memory; preferences contain only opaque references |
@@ -54,11 +54,12 @@ presentation state and calls those adapters through their interfaces.
 The manifest includes document word-count summaries. See
 [project-format](../../crates/parchmint-project-format/README.md) for the complete
 saved resource set and [desktop](../../crates/parchmint-desktop/README.md) for
-platform application-data paths.
+platform application storage paths.
 
 History contains completed project snapshots. Recovery may contain newer edits.
 Search caches, workspace layout, preferences, and recovery records do not enter
-History.
+History. Search caches remain device-local and are rebuilt from current project
+text when missing or incompatible.
 
 | Live state | Owner |
 | --- | --- |
