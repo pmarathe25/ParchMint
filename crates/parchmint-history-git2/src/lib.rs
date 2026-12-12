@@ -22,7 +22,9 @@ use parchmint_history_api::{
     HistoryState, HistoryStore, MaintenanceBudget, MaintenanceReport, RestorePlan, SnapshotName,
     SnapshotPreview, SnapshotResourcePaths,
 };
-use parchmint_project_format::{CanonicalRelativePath, ContentHash, ProjectFormatCodec};
+use parchmint_project_format::{
+    CanonicalRelativePath, ContentHash, ProjectFormatCodec, portable_path_key,
+};
 use parchmint_project_fs::{
     NativeProjectFileSystem, ProjectFileSystem, ProjectRootCapability as NativeProjectRoot,
 };
@@ -1653,7 +1655,7 @@ fn snapshot_tree_entries(
         if !is_history_resource(&path) {
             return Err(corrupt("checkpoint tree contains an unexpected path"));
         }
-        if !portable_paths.insert(path.as_str().to_lowercase()) {
+        if !portable_paths.insert(portable_path_key(path.as_str())) {
             return Err(corrupt(
                 "checkpoint tree paths collide on a portable filesystem",
             ));
@@ -1674,7 +1676,7 @@ fn validate_resource_paths<'a>(
                 reason: "is not part of canonical project History",
             });
         }
-        if !portable.insert(path.as_str().to_lowercase()) {
+        if !portable.insert(portable_path_key(path.as_str())) {
             return Err(HistoryError::InvalidInput {
                 field: "checkpoint resource paths",
                 reason: "collide on a portable filesystem",

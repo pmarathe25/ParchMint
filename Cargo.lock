@@ -3575,6 +3575,7 @@ dependencies = [
 name = "parchmint-project-format"
 version = "0.2.1"
 dependencies = [
+ "icu_normalizer",
  "parchmint-contracts",
  "parchmint-domain",
  "serde_json",

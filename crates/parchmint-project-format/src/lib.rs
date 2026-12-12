@@ -18,6 +18,7 @@ use std::{
     fmt,
 };
 
+use icu_normalizer::ComposingNormalizer;
 use parchmint_contracts::{
     AnnotationAnchor, AnnotationMessage, AnnotationThread, AnnotationValue,
     generated::AnnotationSidecarV1,
@@ -138,6 +139,7 @@ impl CanonicalRelativePath {
             return Self::unsafe_path(path, "drive-qualified paths are not relative");
         }
 
+        let nfc = ComposingNormalizer::new_nfc();
         for segment in path.split('/') {
             if segment.is_empty() {
                 return Self::unsafe_path(path, "empty path segments are not normalized");
@@ -156,8 +158,8 @@ impl CanonicalRelativePath {
             }) {
                 return Self::unsafe_path(path, "path contains a nonportable character");
             }
-            if segment.chars().any(is_combining_mark) {
-                return Self::unsafe_path(path, "path must use precomposed Unicode characters");
+            if nfc.normalize(segment).as_bytes() != segment.as_bytes() {
+                return Self::unsafe_path(path, "path must use NFC-normalized Unicode");
             }
             if is_windows_device_name(segment) {
                 return Self::unsafe_path(path, "path uses a reserved Windows device name");
@@ -200,6 +202,12 @@ impl CanonicalRelativePath {
             reason,
         })
     }
+}
+
+/// Returns the normalized lowercase key used to detect portable path aliases.
+pub fn portable_path_key(path: &str) -> String {
+    let folded = path.to_lowercase();
+    ComposingNormalizer::new_nfc().normalize(&folded).to_string()
 }
 
 impl fmt::Display for CanonicalRelativePath {
@@ -2564,7 +2572,7 @@ fn validate_paths<'a>(
 ) -> Result<(), FormatError> {
     let mut portable_paths = BTreeMap::new();
     for path in paths {
-        let folded = path.as_str().to_lowercase();
+        let folded = portable_path_key(path.as_str());
         if let Some(first) = portable_paths.insert(folded, path.as_str()) {
             return Err(FormatError::PathCollision {
                 first: first.to_owned(),
@@ -2594,10 +2602,6 @@ fn annotation_path(document_id: &str) -> Result<CanonicalRelativePath, FormatErr
         ));
     }
     CanonicalRelativePath::parse(format!("annotations/{document_id}.json"))
-}
-
-fn is_combining_mark(character: char) -> bool {
-    matches!(character as u32, 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
 }
 
 fn is_windows_device_name(segment: &str) -> bool {
@@ -4567,6 +4571,41 @@ mod tests {
         );
         assert!(CanonicalRelativePath::parse("manuscript/cafe\u{301}.html").is_err());
         assert!(CanonicalRelativePath::parse("manuscript/café.html").is_ok());
+    }
+
+    #[test]
+    fn relative_paths_require_nfc_unicode() {
+        for (decomposed, composed) in [
+            ("manuscript/cafe\u{301}.html", "manuscript/café.html"),
+            ("manuscript/か\u{3099}.html", "manuscript/が.html"),
+            ("manuscript/は\u{309a}.html", "manuscript/ぱ.html"),
+        ] {
+            assert!(CanonicalRelativePath::parse(decomposed).is_err());
+            assert_eq!(
+                CanonicalRelativePath::parse(composed).unwrap().as_str(),
+                composed
+            );
+        }
+    }
+
+    #[test]
+    fn project_decode_normalizes_case_collision_keys() {
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            CanonicalRelativePath::parse("manuscript/İ.html").unwrap(),
+            b"<p>one</p>".to_vec(),
+        );
+        resources.insert(
+            CanonicalRelativePath::parse("manuscript/i\u{307}.html").unwrap(),
+            b"<p>two</p>".to_vec(),
+        );
+        assert!(matches!(
+            codec().decode_project(CanonicalInputSet {
+                format_control: Some(FORMAT_CONTROL_V1.to_vec()),
+                resources,
+            }),
+            Err(FormatError::PathCollision { .. })
+        ));
     }
 
     #[test]

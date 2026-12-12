@@ -374,6 +374,7 @@ fn stage_rejects_portable_path_collisions_without_touching_targets() {
     for paths in [
         ["manuscript/Chapter.html", "manuscript/chapter.html"],
         ["manuscript/caf\u{e9}.html", "manuscript/cafe\u{301}.html"],
+        ["manuscript/が.html", "manuscript/か\u{3099}.html"],
     ] {
         let plan = AtomicWritePlan::new(
             paths
